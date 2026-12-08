@@ -9,9 +9,20 @@ import { requireAuth, type AuthUser } from '../../shared/middleware/auth.js';
 import { clearLoginRateLimit, loginRateLimit } from '../../shared/middleware/loginRateLimit.js';
 import { sendSuccess } from '../../shared/http/response.js';
 import { sendFailure } from '../../shared/http/response.js';
-import { accessTokenLifetimeSeconds, createAccessToken } from '../../shared/auth/accessToken.js';
+import {
+  accessTokenLifetimeSeconds,
+  createAccessToken,
+  verifyAccessToken,
+} from '../../shared/auth/accessToken.js';
 import crypto from 'node:crypto';
-import { pool, withTransaction } from '../../shared/db/pool.js';
+import {
+  getUserIdForRefreshToken,
+  invalidateSessionByRefreshToken,
+  invalidateUserTokens,
+  isLatestAccessToken,
+  registerLatestTokenSession,
+  rotateLatestTokenSession,
+} from '../../shared/auth/tokenSessionStore.js';
 
 const loginSchema = z.object({
   email: z.string().trim().email().max(254),
@@ -22,8 +33,6 @@ export const authRouter = Router();
 
 const refreshLifetimeSeconds = 30 * 24 * 60 * 60;
 const refreshCookieName = 'refresh_token';
-const hashRefreshToken = (token: string) =>
-  crypto.createHash('sha256').update(token).digest('hex');
 const randomRefreshToken = () => crypto.randomBytes(48).toString('base64url');
 const refreshCookieOptions = () => ({
   httpOnly: true,
@@ -32,19 +41,6 @@ const refreshCookieOptions = () => ({
   path: '/api/v1/auth',
   maxAge: refreshLifetimeSeconds * 1000,
 });
-
-const createRefreshSession = async (userId: number) => {
-  const rawToken = randomRefreshToken();
-  const tokenHash = hashRefreshToken(rawToken);
-  const sessionId = crypto.randomUUID();
-  await pool.execute(
-    `INSERT INTO RefreshSessions
-      (SessionId,UserId,TokenHash,IssuedAt,ExpiresAt,RevokedAt,ReplacedByTokenHash)
-     VALUES (:sessionId,:userId,:tokenHash,UTC_TIMESTAMP(3),DATE_ADD(UTC_TIMESTAMP(3), INTERVAL :lifetime SECOND),NULL,NULL)`,
-    { sessionId, userId, tokenHash, lifetime: refreshLifetimeSeconds },
-  );
-  return rawToken;
-};
 
 authRouter.post('/login', (req, res, next) => {
   res.setHeader('Cache-Control', 'no-store');
@@ -86,7 +82,13 @@ authRouter.post('/login', (req, res, next) => {
     }
     const user: AuthUser = { userId: row.UserId, email: row.Email, role: row.Role, name: row.FullName };
     const accessToken = createAccessToken(user);
-    const refreshToken = await createRefreshSession(user.userId);
+    const refreshToken = randomRefreshToken();
+    registerLatestTokenSession(
+      user,
+      accessToken,
+      refreshToken,
+      Date.now() + refreshLifetimeSeconds * 1000,
+    );
     clearLoginRateLimit(req);
     res.cookie(refreshCookieName, refreshToken, refreshCookieOptions());
     return sendSuccess(res, {
@@ -112,82 +114,67 @@ authRouter.post('/refresh', async (req, res, next) => {
     return sendFailure(res, 401, 'Session expired or invalid');
   }
   try {
-    const oldHash = hashRefreshToken(rawToken);
-    const rotated = await withTransaction(async (tx) => {
-      const [rows] = await tx.execute(
-        `SELECT s.SessionId,s.UserId,s.TokenHash,s.ExpiresAt,s.RevokedAt,
-                u.FullName,u.Email,u.Role,u.IsActive
-         FROM RefreshSessions s
-         JOIN Users u ON u.UserId=s.UserId
-         WHERE s.TokenHash=:tokenHash
-         LIMIT 1
-         FOR UPDATE`,
-        { tokenHash: oldHash },
-      );
-      const row = (rows as Array<{
-        SessionId: string;
-        UserId: number;
-        ExpiresAt: Date;
-        RevokedAt: Date | null;
-        FullName: string;
-        Email: string;
-        Role: string;
-        IsActive: number | boolean;
-      }>)[0];
-      if (!row || row.RevokedAt || Number(row.IsActive) !== 1
-        || new Date(row.ExpiresAt).getTime() <= Date.now()) {
-        throw new AppError(401, 'Session expired or invalid', 'UNAUTHENTICATED');
-      }
+    const userId = getUserIdForRefreshToken(rawToken);
+    if (userId === undefined) return sendFailure(res, 401, 'Session expired or invalid');
 
-      const newRawToken = randomRefreshToken();
-      const newHash = hashRefreshToken(newRawToken);
-      await tx.execute(
-        'UPDATE RefreshSessions SET RevokedAt=UTC_TIMESTAMP(3),ReplacedByTokenHash=:newHash WHERE SessionId=:sessionId',
-        { newHash, sessionId: row.SessionId },
-      );
-      await tx.execute(
-        `INSERT INTO RefreshSessions
-          (SessionId,UserId,TokenHash,IssuedAt,ExpiresAt,RevokedAt,ReplacedByTokenHash)
-         VALUES (:newSessionId,:userId,:newHash,UTC_TIMESTAMP(3),DATE_ADD(UTC_TIMESTAMP(3), INTERVAL :lifetime SECOND),NULL,NULL)`,
-        {
-          newSessionId: crypto.randomUUID(),
-          userId: row.UserId,
-          newHash,
-          lifetime: refreshLifetimeSeconds,
-        },
-      );
-      return {
-        rawToken: newRawToken,
-        user: {
-          userId: row.UserId,
-          email: row.Email,
-          role: row.Role,
-          name: row.FullName,
-        } satisfies AuthUser,
-      };
-    });
-    res.cookie(refreshCookieName, rotated.rawToken, refreshCookieOptions());
-    const accessToken = createAccessToken(rotated.user);
+    const result = await withConnection((db) => db.execute(
+      'SELECT UserId,FullName,Email,`Role`,IsActive FROM Users WHERE UserId=:userId LIMIT 1',
+      { userId },
+    ));
+    const row = (result[0] as Array<{
+      UserId: number;
+      FullName: string;
+      Email: string;
+      Role: string;
+      IsActive: number | boolean;
+    }>)[0];
+    if (!row || Number(row.IsActive) !== 1) {
+      invalidateUserTokens(userId);
+      return sendFailure(res, 401, 'Session expired or invalid');
+    }
+
+    const user: AuthUser = {
+      userId: row.UserId,
+      email: row.Email,
+      role: row.Role,
+      name: row.FullName,
+    };
+    const accessToken = createAccessToken(user);
+    const refreshToken = randomRefreshToken();
+    if (!rotateLatestTokenSession(
+      rawToken,
+      user,
+      accessToken,
+      refreshToken,
+      Date.now() + refreshLifetimeSeconds * 1000,
+    )) {
+      return sendFailure(res, 401, 'Session expired or invalid');
+    }
+    res.cookie(refreshCookieName, refreshToken, refreshCookieOptions());
     return sendSuccess(res, {
       access_token: accessToken,
       token_type: 'Bearer',
       expires_in: accessTokenLifetimeSeconds,
-      user: rotated.user,
+      user,
     }, 200, 'Access token renewed');
   } catch (error) {
-    if (error instanceof AppError) return sendFailure(res, 401, 'Session expired or invalid');
     return next(error);
   }
 });
 
-authRouter.post('/logout', async (req, res) => {
+authRouter.post('/logout', (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
   const rawToken = req.cookies?.[refreshCookieName];
-  if (rawToken && typeof rawToken === 'string') {
-    await pool.execute(
-      'UPDATE RefreshSessions SET RevokedAt=UTC_TIMESTAMP(3) WHERE TokenHash=:tokenHash AND RevokedAt IS NULL',
-      { tokenHash: hashRefreshToken(rawToken) },
-    );
+  if (typeof rawToken === 'string') invalidateSessionByRefreshToken(rawToken);
+
+  const match = req.get('authorization')?.match(/^Bearer ([^\s]+)$/i);
+  if (match?.[1]) {
+    try {
+      const user = verifyAccessToken(match[1]);
+      if (isLatestAccessToken(user.userId, match[1])) invalidateUserTokens(user.userId);
+    } catch {
+      // Logout remains idempotent when the access token has expired or is malformed.
+    }
   }
   res.clearCookie(refreshCookieName, {
     httpOnly: true,

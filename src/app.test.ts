@@ -1,8 +1,103 @@
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import argon2 from 'argon2';
+import jwt from 'jsonwebtoken';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { AddressInfo } from 'node:net';
 import type { Server } from 'node:http';
 import { app } from './app.js';
-import { createAccessToken } from './shared/auth/accessToken.js';
+import { env } from './config/env.js';
+import { createAccessToken, type AuthUser } from './shared/auth/accessToken.js';
+import {
+  invalidateUserTokens,
+  registerLatestTokenSession,
+} from './shared/auth/tokenSessionStore.js';
+
+const { mockUsers, mockSqlStatements } = vi.hoisted(() => ({
+  mockUsers: new Map<number, {
+    UserId: number;
+    FullName: string;
+    Email: string;
+    PasswordHash: string;
+    Role: string;
+    IsActive: number;
+  }>(),
+  mockSqlStatements: [] as string[],
+}));
+
+vi.mock('./shared/db/pool.js', () => {
+  const execute = async (sql: string, params: Record<string, unknown> = {}) => {
+    mockSqlStatements.push(sql);
+    if (sql.includes('WHERE Email=:email')) {
+      const email = String(params.email).toLowerCase();
+      const row = [...mockUsers.values()].find((user) => user.Email.toLowerCase() === email);
+      return [row ? [row] : [], []];
+    }
+    if (sql.includes('WHERE UserId=:userId')) {
+      const row = mockUsers.get(Number(params.userId));
+      if (sql.includes('SELECT IsActive')) {
+        return [row ? [{ IsActive: row.IsActive }] : [], []];
+      }
+      return [row ? [row] : [], []];
+    }
+    if (sql.includes('UPDATE Users SET PasswordHash=:passwordHash')) {
+      const row = mockUsers.get(Number(params.userId));
+      if (row) row.PasswordHash = String(params.passwordHash);
+    }
+    return [[], []];
+  };
+
+  return {
+    withConnection: async <T>(operation: (db: { execute: typeof execute }) => Promise<T>) =>
+      operation({ execute }),
+    withTransaction: async () => {
+      throw new Error('Unexpected transaction in authentication tests');
+    },
+    pool: { execute },
+  };
+});
+
+const registerTestAccessToken = (user: AuthUser) => {
+  const token = createAccessToken(user);
+  mockUsers.set(user.userId, {
+    UserId: user.userId,
+    FullName: user.name,
+    Email: user.email,
+    PasswordHash: 'unused-test-hash',
+    Role: user.role,
+    IsActive: 1,
+  });
+  registerLatestTokenSession(user, token);
+  return token;
+};
+
+const createTestLogin = async () => {
+  const password = 'TestPassword12';
+  const user = {
+    userId: 42,
+    email: 'accounts@example.test',
+    role: 'Accounts',
+    name: 'Accounts Tester',
+  };
+  mockUsers.set(user.userId, {
+    UserId: user.userId,
+    FullName: user.name,
+    Email: user.email,
+    PasswordHash: await argon2.hash(password),
+    Role: user.role,
+    IsActive: 1,
+  });
+  const response = await fetch(`${baseUrl}/api/v1/auth/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email: user.email, password }),
+  });
+  const body = await response.json();
+  return {
+    user,
+    response,
+    body,
+    cookie: response.headers.get('set-cookie')?.split(';', 1)[0],
+  };
+};
 
 let server: Server;
 let baseUrl = '';
@@ -18,6 +113,13 @@ afterAll(async () => {
   await new Promise<void>((resolve, reject) => {
     server.close((error) => error ? reject(error) : resolve());
   });
+});
+
+afterEach(() => {
+  invalidateUserTokens(7);
+  invalidateUserTokens(42);
+  mockUsers.clear();
+  mockSqlStatements.length = 0;
 });
 
 describe('API authentication and response envelope', () => {
@@ -60,8 +162,18 @@ describe('API authentication and response envelope', () => {
     });
   });
 
+  it.each(['Bearer', 'Bearer token with-spaces', 'Basic abc'])(
+    'rejects malformed Authorization header %s',
+    async (authorization) => {
+      const response = await fetch(`${baseUrl}/api/v1/auth/me`, {
+        headers: { Authorization: authorization },
+      });
+      expect(response.status).toBe(401);
+    },
+  );
+
   it('returns a standard 401 for a tampered bearer token', async () => {
-    const accessToken = createAccessToken({
+    const accessToken = registerTestAccessToken({
       userId: 7,
       email: 'read-only-test@sandypaws.example',
       role: 'Supervisor',
@@ -78,8 +190,76 @@ describe('API authentication and response envelope', () => {
     expect(body.responseCode).toBe('102');
   });
 
+  it('rejects an expired token even when it is the registered latest token', async () => {
+    const user: AuthUser = {
+      userId: 7,
+      email: 'read-only-test@sandypaws.example',
+      role: 'Supervisor',
+      name: 'Read-only API test',
+    };
+    const expiredToken = jwt.sign(
+      { email: user.email, role: user.role, name: user.name },
+      env.jwtSecret,
+      {
+        algorithm: 'HS256',
+        subject: String(user.userId),
+        issuer: env.jwtIssuer,
+        audience: env.jwtAudience,
+        expiresIn: -1,
+      },
+    );
+    mockUsers.set(user.userId, {
+      UserId: user.userId,
+      FullName: user.name,
+      Email: user.email,
+      PasswordHash: 'unused-test-hash',
+      Role: user.role,
+      IsActive: 1,
+    });
+    registerLatestTokenSession(user, expiredToken);
+
+    const response = await fetch(`${baseUrl}/api/v1/auth/me`, {
+      headers: { Authorization: `Bearer ${expiredToken}` },
+    });
+    expect(response.status).toBe(401);
+  });
+
+  it('rejects a correctly signed token with the wrong issuer', async () => {
+    const user: AuthUser = {
+      userId: 7,
+      email: 'read-only-test@sandypaws.example',
+      role: 'Supervisor',
+      name: 'Read-only API test',
+    };
+    const invalidToken = jwt.sign(
+      { email: user.email, role: user.role, name: user.name },
+      env.jwtSecret,
+      {
+        algorithm: 'HS256',
+        subject: String(user.userId),
+        issuer: 'unexpected-issuer',
+        audience: env.jwtAudience,
+        expiresIn: 900,
+      },
+    );
+    mockUsers.set(user.userId, {
+      UserId: user.userId,
+      FullName: user.name,
+      Email: user.email,
+      PasswordHash: 'unused-test-hash',
+      Role: user.role,
+      IsActive: 1,
+    });
+    registerLatestTokenSession(user, invalidToken);
+
+    const response = await fetch(`${baseUrl}/api/v1/auth/me`, {
+      headers: { Authorization: `Bearer ${invalidToken}` },
+    });
+    expect(response.status).toBe(401);
+  });
+
   it('rejects invalid Pre-Booking payloads before database access', async () => {
-    const accessToken = createAccessToken({
+    const accessToken = registerTestAccessToken({
       userId: 7,
       email: 'read-only-test@sandypaws.example',
       role: 'Supervisor',
@@ -139,7 +319,7 @@ describe('API authentication and response envelope', () => {
   });
 
   it('denies an Operations employee payment confirmation before touching SQL', async () => {
-    const accessToken = createAccessToken({
+    const accessToken = registerTestAccessToken({
       userId: 7,
       email: 'operations@sandypaws.example',
       role: 'Operations',
@@ -157,6 +337,89 @@ describe('API authentication and response envelope', () => {
       responseCode: '103',
       responseData: '',
     });
+  });
+
+  it('keeps email/password login and rotates tokens without SQL token-table access', async () => {
+    const login = await createTestLogin();
+    expect(login.response.status).toBe(200);
+    expect(login.body.responseData).toMatchObject({
+      token_type: 'Bearer',
+      expires_in: 900,
+      user: { email: login.user.email },
+    });
+    expect(login.cookie).toMatch(/^refresh_token=/);
+
+    const initialAccessToken = login.body.responseData.access_token as string;
+    const initialMe = await fetch(`${baseUrl}/api/v1/auth/me`, {
+      headers: { Authorization: `Bearer ${initialAccessToken}` },
+    });
+    expect(initialMe.status).toBe(200);
+
+    const secondLogin = await createTestLogin();
+    const supersededLogin = await fetch(`${baseUrl}/api/v1/auth/me`, {
+      headers: { Authorization: `Bearer ${initialAccessToken}` },
+    });
+    expect(supersededLogin.status).toBe(401);
+    const currentLoginToken = secondLogin.body.responseData.access_token as string;
+
+    const refresh = await fetch(`${baseUrl}/api/v1/auth/refresh`, {
+      method: 'POST',
+      headers: { Cookie: secondLogin.cookie! },
+    });
+    const refreshBody = await refresh.json();
+    const rotatedCookie = refresh.headers.get('set-cookie')?.split(';', 1)[0];
+    const refreshedAccessToken = refreshBody.responseData.access_token as string;
+    expect(refresh.status).toBe(200);
+    expect(refreshBody.responseData.expires_in).toBe(900);
+    expect(rotatedCookie).toMatch(/^refresh_token=/);
+
+    const staleAccess = await fetch(`${baseUrl}/api/v1/auth/me`, {
+      headers: { Authorization: `Bearer ${currentLoginToken}` },
+    });
+    expect(staleAccess.status).toBe(401);
+
+    const staleRefresh = await fetch(`${baseUrl}/api/v1/auth/refresh`, {
+      method: 'POST',
+      headers: { Cookie: secondLogin.cookie! },
+    });
+    expect(staleRefresh.status).toBe(401);
+
+    const refreshedMe = await fetch(`${baseUrl}/api/v1/auth/me`, {
+      headers: { Authorization: `Bearer ${refreshedAccessToken}` },
+    });
+    expect(refreshedMe.status).toBe(200);
+
+    const logout = await fetch(`${baseUrl}/api/v1/auth/logout`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${refreshedAccessToken}`,
+        Cookie: rotatedCookie!,
+      },
+    });
+    expect(logout.status).toBe(200);
+
+    const afterLogout = await fetch(`${baseUrl}/api/v1/auth/me`, {
+      headers: { Authorization: `Bearer ${refreshedAccessToken}` },
+    });
+    expect(afterLogout.status).toBe(401);
+    expect(mockSqlStatements.every((sql) => !/RefreshSessions|refresh_sessions/i.test(sql))).toBe(true);
+  });
+
+  it('invalidates the latest token when an account is deactivated', async () => {
+    const login = await createTestLogin();
+    const accessToken = login.body.responseData.access_token as string;
+    mockUsers.get(login.user.userId)!.IsActive = 0;
+
+    const deactivatedRequest = await fetch(`${baseUrl}/api/v1/auth/me`, {
+      headers: { Authorization: `Bearer ${accessToken}` },
+    });
+    expect(deactivatedRequest.status).toBe(401);
+
+    mockUsers.get(login.user.userId)!.IsActive = 1;
+    const reactivatedRequest = await fetch(`${baseUrl}/api/v1/auth/me`, {
+      headers: { Authorization: `Bearer ${accessToken}` },
+    });
+    expect(reactivatedRequest.status).toBe(401);
   });
 
   it('returns standardized validation and rate-limit failures without caching login responses', async () => {

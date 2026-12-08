@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import jwt, { type JwtPayload } from 'jsonwebtoken';
 import { env } from '../../config/env.js';
 
@@ -16,6 +17,7 @@ export const createAccessToken = (user: AuthUser) => jwt.sign(
   {
     algorithm: 'HS256',
     subject: String(user.userId),
+    jwtid: crypto.randomUUID(),
     issuer: env.jwtIssuer,
     audience: env.jwtAudience,
     expiresIn: accessTokenLifetimeSeconds,
