@@ -27,18 +27,20 @@ export const withTransaction = async <T>(
   operation: (connection: DbConnection) => Promise<T>,
 ) => {
   const connection = await pool.getConnection();
-  await connection.beginTransaction();
   try {
-    const result = await operation(connection);
-    await connection.commit();
-    return result;
-  } catch (error) {
+    await connection.beginTransaction();
     try {
-      await connection.rollback();
-    } catch (rollbackError) {
-      throw new AggregateError([error, rollbackError], 'The transaction and rollback both failed.');
+      const result = await operation(connection);
+      await connection.commit();
+      return result;
+    } catch (error) {
+      try {
+        await connection.rollback();
+      } catch (rollbackError) {
+        throw new AggregateError([error, rollbackError], 'The transaction and rollback both failed.');
+      }
+      throw error;
     }
-    throw error;
   } finally {
     connection.release();
   }

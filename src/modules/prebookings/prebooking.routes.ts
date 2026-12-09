@@ -139,11 +139,11 @@ prebookingRouter.post('/', async (req, res, next) => {
       );
       const clientId = (clientInsert as { insertId: number }).insertId;
 
-        const petsJson = JSON.stringify(input.pets.map((pet) => ({
-          petType: pet.petType,
-          breedId: pet.breedId,
-          petName: pet.petName,
-        })));
+      const petsJson = JSON.stringify(input.pets.map((pet) => ({
+        petType: pet.petType,
+        breedId: pet.breedId,
+        petName: pet.petName,
+      })));
 
       const procResult = await tx.execute(
         'CALL usp_CreatePreBooking(:clientId,:createdByUserId,:movementDirection,:travelMode,:travelPreferences,:petsJson)',
@@ -165,24 +165,26 @@ prebookingRouter.post('/', async (req, res, next) => {
       );
       const pets = petRows as Array<{ PetId: number }>;
 
-        for (let index = 0; index < input.pets.length; index += 1) {
-          const petRow = pets[index];
-          if (!petRow) continue;
-          for (const vaccine of input.pets[index].vaccines) {
-            await tx.execute(
-              'INSERT IGNORE INTO Vaccines (VaccineName) VALUES (:vaccineName)',
-              { vaccineName: vaccine.name },
-            );
-            await tx.execute(
-              `INSERT INTO PetVaccinations (PetId,VaccineId,Status)
-               SELECT :petId,VaccineId,:status
-               FROM Vaccines
-               WHERE VaccineName=:vaccineName
-               ON DUPLICATE KEY UPDATE Status=VALUES(Status)`,
-              { petId: petRow.PetId, vaccineName: vaccine.name, status: vaccine.status },
-            );
-          }
+      for (let index = 0; index < input.pets.length; index += 1) {
+        const petRow = pets[index];
+        if (!petRow) {
+          throw new Error(`The database did not create pet ${index + 1} for the pre-booking.`);
         }
+        for (const vaccine of input.pets[index].vaccines) {
+          await tx.execute(
+            'INSERT IGNORE INTO Vaccines (VaccineName) VALUES (:vaccineName)',
+            { vaccineName: vaccine.name },
+          );
+          await tx.execute(
+            `INSERT INTO PetVaccinations (PetId,VaccineId,Status)
+             SELECT :petId,VaccineId,:status
+             FROM Vaccines
+             WHERE VaccineName=:vaccineName
+             ON DUPLICATE KEY UPDATE Status=VALUES(Status)`,
+            { petId: petRow.PetId, vaccineName: vaccine.name, status: vaccine.status },
+          );
+        }
+      }
 
       return preBookingResult;
     });
@@ -192,6 +194,6 @@ prebookingRouter.post('/', async (req, res, next) => {
       caseRef: result.CaseRef,
     }, 201);
   } catch (error) {
-    next(error instanceof AppError ? error : error);
+    next(error);
   }
 });
