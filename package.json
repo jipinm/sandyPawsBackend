@@ -12,6 +12,7 @@
     "start": "node server.js",
     "seed:dev": "tsx scripts/seed-dev-user.ts",
     "seed:qa": "tsx scripts/seed-qa-users.ts",
+    "seed:admin": "tsx scripts/seed-admin-user.ts",
     "test": "vitest run"
   },
   "dependencies": {

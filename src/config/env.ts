@@ -26,10 +26,32 @@ if (
   throw new Error('JWT_SECRET must be a base64-encoded random 32-byte key');
 }
 
+const configuredCorsOrigins = process.env.CORS_ORIGINS
+  ?? (process.env.NODE_ENV === 'production'
+    ? ''
+    : 'http://localhost:5173,http://127.0.0.1:5173');
+const corsOrigins = [...new Set(
+  configuredCorsOrigins
+    .split(',')
+    .map((origin) => origin.trim())
+    .filter(Boolean),
+)];
+if (corsOrigins.some((origin) => {
+  try {
+    const url = new URL(origin);
+    return !['http:', 'https:'].includes(url.protocol) || url.origin !== origin;
+  } catch {
+    return true;
+  }
+})) {
+  throw new Error('CORS_ORIGINS must be comma-separated HTTP(S) origins without paths or trailing slashes');
+}
+
 export const env = {
   port: Number(process.env.PORT ?? 4000),
   nodeEnv: process.env.NODE_ENV ?? 'development',
   trustProxy: process.env.TRUST_PROXY === 'true',
+  corsOrigins,
   httpsKeyPath: process.env.HTTPS_KEY_PATH || undefined,
   httpsCertPath: process.env.HTTPS_CERT_PATH || undefined,
   db: {

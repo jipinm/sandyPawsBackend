@@ -1,4 +1,4 @@
-import { Router } from 'express';
+import { Router, type NextFunction, type Request, type Response } from 'express';
 import z from 'zod';
 import argon2 from 'argon2';
 import bcrypt from 'bcryptjs';
@@ -41,6 +41,11 @@ const refreshCookieOptions = () => ({
   path: '/api/v1/auth',
   maxAge: refreshLifetimeSeconds * 1000,
 });
+const requireTrustedOrigin = (req: Request, _res: Response, next: NextFunction) => {
+  const origin = req.get('origin');
+  if (!origin || env.corsOrigins.includes(origin)) return next();
+  return next(new AppError(403, 'Request origin is not allowed', 'FORBIDDEN'));
+};
 
 authRouter.post('/login', (req, res, next) => {
   res.setHeader('Cache-Control', 'no-store');
@@ -107,7 +112,7 @@ authRouter.get('/me', requireAuth, (req, res) => {
   return sendSuccess(res, { user: req.authUser! });
 });
 
-authRouter.post('/refresh', async (req, res, next) => {
+authRouter.post('/refresh', requireTrustedOrigin, async (req, res, next) => {
   res.setHeader('Cache-Control', 'no-store');
   const rawToken = req.cookies?.[refreshCookieName];
   if (!rawToken || typeof rawToken !== 'string') {
@@ -162,7 +167,7 @@ authRouter.post('/refresh', async (req, res, next) => {
   }
 });
 
-authRouter.post('/logout', (req, res) => {
+authRouter.post('/logout', requireTrustedOrigin, (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
   const rawToken = req.cookies?.[refreshCookieName];
   if (typeof rawToken === 'string') invalidateSessionByRefreshToken(rawToken);

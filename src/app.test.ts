@@ -136,6 +136,54 @@ describe('API authentication and response envelope', () => {
     });
   });
 
+  it('allows only configured CORS origins and includes credentials support', async () => {
+    const originalOrigins = env.corsOrigins;
+    env.corsOrigins = ['https://frontend.example.test'];
+    try {
+      const allowed = await fetch(`${baseUrl}/api/health`, {
+        headers: { Origin: 'https://frontend.example.test' },
+      });
+      expect(allowed.headers.get('access-control-allow-origin')).toBe('https://frontend.example.test');
+      expect(allowed.headers.get('access-control-allow-credentials')).toBe('true');
+
+      const denied = await fetch(`${baseUrl}/api/health`, {
+        headers: { Origin: 'https://unlisted.example.test' },
+      });
+      expect(denied.headers.get('access-control-allow-origin')).toBeNull();
+    } finally {
+      env.corsOrigins = originalOrigins;
+    }
+  });
+
+  it('rejects untrusted browser origins on cookie-based auth endpoints but allows clients without Origin', async () => {
+    const originalOrigins = env.corsOrigins;
+    env.corsOrigins = ['https://frontend.example.test'];
+    try {
+      const denied = await fetch(`${baseUrl}/api/v1/auth/refresh`, {
+        method: 'POST',
+        headers: { Origin: 'https://unlisted.example.test' },
+      });
+      expect(denied.status).toBe(403);
+
+      const allowed = await fetch(`${baseUrl}/api/v1/auth/refresh`, {
+        method: 'POST',
+        headers: { Origin: 'https://frontend.example.test' },
+      });
+      expect(allowed.status).toBe(401);
+
+      const deniedLogout = await fetch(`${baseUrl}/api/v1/auth/logout`, {
+        method: 'POST',
+        headers: { Origin: 'https://unlisted.example.test' },
+      });
+      expect(deniedLogout.status).toBe(403);
+
+      const noOrigin = await fetch(`${baseUrl}/api/v1/auth/refresh`, { method: 'POST' });
+      expect(noOrigin.status).toBe(401);
+    } finally {
+      env.corsOrigins = originalOrigins;
+    }
+  });
+
   it('returns a standardized 401 when refresh is requested without a session', async () => {
     const response = await fetch(`${baseUrl}/api/v1/auth/refresh`, { method: 'POST' });
     const body = await response.json();

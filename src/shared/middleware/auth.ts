@@ -51,6 +51,8 @@ export const requireAuth = async (req: Request, _res: Response, next: NextFuncti
 };
 
 export const requireRole = (...roles: string[]) => (req: Request, _res: Response, next: NextFunction) =>
-  req.authUser && roles.some((role) => role.toLowerCase() === req.authUser?.role.toLowerCase())
+  req.authUser
+    && (req.authUser.role.toLowerCase() === 'admin'
+      || roles.some((role) => role.toLowerCase() === req.authUser?.role.toLowerCase()))
     ? next()
     : next(new AppError(403, 'Insufficient permissions', 'FORBIDDEN'));

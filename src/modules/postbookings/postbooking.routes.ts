@@ -21,6 +21,7 @@ const taskSchema = z.object({
   id: idSchema.optional(),
   type: z.string().trim().min(1).max(60),
   team: z.enum(['Post-Booking', 'Accounts', 'Information Gathering', 'Ground Logistics']),
+  flightLegId: z.union([idSchema, z.literal('')]).optional().default(''),
   assignee: text(20),
   status: z.enum(['Queued', 'Assigned', 'In progress', 'Completed', 'Reassigned']),
   started: dateSchema,
@@ -63,6 +64,8 @@ const legSchema = z.object({
   to: z.string().trim().length(3),
   depart: dateSchema,
   arrive: dateSchema,
+  flightStatus: z.enum(['', 'OnSchedule', 'Delayed']).optional().default(''),
+  disruptionReason: text(500),
 });
 
 const journeySchema = z.object({
@@ -129,6 +132,15 @@ const caseSchema = z.object({
 
 const moduleSchema = z.enum(['journey', 'moccae', 'checkin', 'receiver', 'tasks']);
 const moduleBodySchema = z.object({ caseItem: caseSchema });
+const cancellationSchema = z.object({
+  reason: z.string().trim().min(1).max(500),
+  cancelledBy: z.enum([
+    'cancelled_by_client',
+    'cancelled_by_flight',
+    'cancelled_by_operations',
+    'cancelled_by_other',
+  ]),
+});
 
 const TEAM_CODES: Record<string, string> = {
   'Post-Booking': 'PostBooking',
@@ -175,9 +187,12 @@ async function inTransaction<T>(db: DbPool, operation: (tx: MariaDbTransaction) 
 async function ensureActiveCase(tx: MariaDbTransaction, postBookingId: number) {
   const result = await new sql.Request(tx)
     .input('PostBookingId', sql.Int, postBookingId)
-    .query('SELECT WorkflowStatus FROM PostBookings WHERE PostBookingId=@PostBookingId');
+    .query('SELECT WorkflowStatus,CaseStatus FROM PostBookings WHERE PostBookingId=@PostBookingId');
   const row = result.recordset[0];
   if (!row) throw new AppError(404, 'Post-Booking case not found.', 'POSTBOOKING_NOT_FOUND');
+  if (row.CaseStatus !== 'Active') {
+    throw new AppError(409, 'Completed or cancelled cases cannot be changed.', 'CASE_TERMINAL');
+  }
   if (row.WorkflowStatus !== 'OperationsActive') {
     throw new AppError(409, 'Operations modules are available after down payment confirmation.', 'CASE_NOT_ACTIVE');
   }
@@ -189,7 +204,12 @@ function petIdAt(caseItem: z.infer<typeof caseSchema>, index: string) {
   return pet.id;
 }
 
-async function saveJourneys(tx: MariaDbTransaction, postBookingId: number, caseItem: z.infer<typeof caseSchema>) {
+async function saveJourneys(
+  tx: MariaDbTransaction,
+  postBookingId: number,
+  userId: number,
+  caseItem: z.infer<typeof caseSchema>,
+) {
   for (const journey of caseItem.journeys) {
     const isLand = caseItem.mode === 'land';
     const monthParts = journey.month ? journey.month.split('-').map(Number) : [];
@@ -315,8 +335,20 @@ async function saveJourneys(tx: MariaDbTransaction, postBookingId: number, caseI
 
     const existingLegs = await new sql.Request(tx)
       .input('JourneyId', sql.Int, journeyId)
-      .query('SELECT FlightLegId,LegNumber FROM FlightLegs WHERE JourneyId=@JourneyId');
-    const storedLegs = existingLegs.recordset as Array<{ FlightLegId: number; LegNumber: number }>;
+      .query(`
+        SELECT l.FlightLegId,l.LegNumber,l.ScheduledDepartureAt,l.ScheduledArrivalAt,
+               (SELECT e.FlightStatus FROM FlightLegStatusEvents e
+                WHERE e.FlightLegId=l.FlightLegId
+                ORDER BY e.StatusAt DESC,e.FlightLegStatusEventId DESC LIMIT 1) AS FlightStatus
+        FROM FlightLegs l WHERE l.JourneyId=@JourneyId
+      `);
+    const storedLegs = existingLegs.recordset as Array<{
+      FlightLegId: number;
+      LegNumber: number;
+      ScheduledDepartureAt: Date | null;
+      ScheduledArrivalAt: Date | null;
+      FlightStatus: string | null;
+    }>;
     const incomingLegIds = journey.legs.flatMap((leg) => leg.id ? [leg.id] : []);
     const retainedLegIds = new Set(incomingLegIds);
     if (retainedLegIds.size !== incomingLegIds.length) {
@@ -328,6 +360,12 @@ async function saveJourneys(tx: MariaDbTransaction, postBookingId: number, caseI
     }
     const removedLegs = storedLegs.filter((leg) => !retainedLegIds.has(leg.FlightLegId));
     for (const existing of removedLegs) {
+      const linkedTask = await new sql.Request(tx)
+        .input('FlightLegId', sql.Int, existing.FlightLegId)
+        .query('SELECT TaskId FROM PostBookingTasks WHERE FlightLegId=@FlightLegId LIMIT 1');
+      if (linkedTask.recordset.length) {
+        throw new AppError(409, 'A flight leg with linked follow-up tasks cannot be removed.', 'FLIGHT_LEG_HAS_TASKS');
+      }
       const status = await new sql.Request(tx)
         .input('FlightLegId', sql.Int, existing.FlightLegId)
         .query('SELECT FlightLegStatusEventId FROM FlightLegStatusEvents WHERE FlightLegId=@FlightLegId LIMIT 1');
@@ -361,6 +399,16 @@ async function saveJourneys(tx: MariaDbTransaction, postBookingId: number, caseI
 
     for (let index = 0; index < journey.legs.length; index += 1) {
       const leg = journey.legs[index];
+      const stored = leg.id ? storedLegs.find((existing) => existing.FlightLegId === leg.id) : undefined;
+      const depart = asDate(leg.depart);
+      const arrive = asDate(leg.arrive);
+      const scheduleChanged = Boolean(stored && (
+        new Date(stored.ScheduledDepartureAt ?? 0).getTime() !== new Date(depart ?? 0).getTime()
+        || new Date(stored.ScheduledArrivalAt ?? 0).getTime() !== new Date(arrive ?? 0).getTime()
+      ));
+      if ((leg.flightStatus === 'Delayed' || scheduleChanged) && !leg.disruptionReason.trim()) {
+        throw new AppError(422, 'Enter a disruption reason for delayed or rescheduled flights.', 'DISRUPTION_REASON_REQUIRED');
+      }
       const legRequest = new sql.Request(tx)
         .input('FlightLegId', sql.Int, leg.id ?? null)
         .input('JourneyId', sql.Int, journeyId)
@@ -369,23 +417,44 @@ async function saveJourneys(tx: MariaDbTransaction, postBookingId: number, caseI
         .input('FlightNumber', sql.NVarChar(30), leg.flight || null)
         .input('DepartureAirportCode', sql.Char(3), leg.from.toUpperCase())
         .input('ArrivalAirportCode', sql.Char(3), leg.to.toUpperCase())
-        .input('ScheduledDepartureAt', sql.DateTimeOffset(0), asDate(leg.depart))
-        .input('ScheduledArrivalAt', sql.DateTimeOffset(0), asDate(leg.arrive));
+        .input('ScheduledDepartureAt', sql.DateTimeOffset(0), depart)
+        .input('ScheduledArrivalAt', sql.DateTimeOffset(0), arrive)
+        .input('DisruptionReason', sql.NVarChar(500), leg.disruptionReason.trim() || null);
+      let savedFlightLegId = leg.id;
       if (leg.id) {
         await legRequest.query(`
           UPDATE FlightLegs
           SET LegNumber=:LegNumber,CarrierName=:CarrierName,FlightNumber=:FlightNumber,
               DepartureAirportCode=:DepartureAirportCode,ArrivalAirportCode=:ArrivalAirportCode,
-              ScheduledDepartureAt=:ScheduledDepartureAt,ScheduledArrivalAt=:ScheduledArrivalAt
+              PreviousScheduledDepartureAt=CASE
+                WHEN NOT (ScheduledDepartureAt <=> :ScheduledDepartureAt) THEN ScheduledDepartureAt
+                ELSE PreviousScheduledDepartureAt END,
+              PreviousScheduledArrivalAt=CASE
+                WHEN NOT (ScheduledArrivalAt <=> :ScheduledArrivalAt) THEN ScheduledArrivalAt
+                ELSE PreviousScheduledArrivalAt END,
+              ScheduledDepartureAt=:ScheduledDepartureAt,ScheduledArrivalAt=:ScheduledArrivalAt,
+              DisruptionReason=:DisruptionReason
           WHERE FlightLegId=:FlightLegId AND JourneyId=:JourneyId;
         `);
       } else {
-        await legRequest.query(`
+        const insertedLeg = await legRequest.query(`
           INSERT INTO FlightLegs
             (JourneyId,LegNumber,CarrierName,FlightNumber,DepartureAirportCode,ArrivalAirportCode,ScheduledDepartureAt,ScheduledArrivalAt)
           VALUES
             (:JourneyId,:LegNumber,:CarrierName,:FlightNumber,:DepartureAirportCode,:ArrivalAirportCode,:ScheduledDepartureAt,:ScheduledArrivalAt);
         `);
+        savedFlightLegId = insertedLeg.recordset[0]?.insertId as number;
+      }
+      if (leg.flightStatus && leg.flightStatus !== (stored?.FlightStatus ?? null)) {
+        if (!savedFlightLegId) throw new Error('The saved flight leg did not return an ID.');
+        await new sql.Request(tx)
+          .input('FlightLegId', sql.Int, savedFlightLegId)
+          .input('FlightStatus', sql.VarChar(30), leg.flightStatus)
+          .input('RecordedByUserId', sql.Int, userId)
+          .query(`
+            INSERT INTO FlightLegStatusEvents (FlightLegId,FlightStatus,StatusAt,Source,RecordedByUserId)
+            VALUES (:FlightLegId,:FlightStatus,UTC_TIMESTAMP(0),'Operator',:RecordedByUserId);
+          `);
       }
     }
 
@@ -672,6 +741,20 @@ async function saveReceivers(tx: MariaDbTransaction, postBookingId: number, user
 
 async function saveTasks(tx: MariaDbTransaction, postBookingId: number, caseItem: z.infer<typeof caseSchema>) {
   for (const task of caseItem.tasks) {
+    const flightLegId = task.flightLegId === '' ? null : task.flightLegId;
+    if (flightLegId !== null) {
+      const leg = await new sql.Request(tx)
+        .input('FlightLegId', sql.Int, flightLegId)
+        .input('PostBookingId', sql.Int, postBookingId)
+        .query(`
+          SELECT l.FlightLegId FROM FlightLegs l
+          JOIN ExportJourneys j ON j.JourneyId=l.JourneyId
+          WHERE l.FlightLegId=@FlightLegId AND j.PostBookingId=@PostBookingId
+        `);
+      if (!leg.recordset.length) {
+        throw new AppError(422, 'The selected follow-up flight leg does not belong to this case.', 'INVALID_TASK_FLIGHT_LEG');
+      }
+    }
     const assignedToUserId = task.assignee ? Number(task.assignee) : null;
     const taskStatus = task.status === 'In progress' ? 'InProgress' : task.status;
     if (taskStatus !== 'Queued' && !assignedToUserId) {
@@ -683,6 +766,7 @@ async function saveTasks(tx: MariaDbTransaction, postBookingId: number, caseItem
     const assignedAt = assignedToUserId ? asDate(task.assignedAt) ?? new Date() : null;
     const taskRequest = new sql.Request(tx)
       .input('PostBookingId', sql.Int, postBookingId)
+      .input('FlightLegId', sql.Int, flightLegId)
       .input('TaskType', sql.NVarChar(60), task.type.trim())
       .input('AssignedTeam', sql.VarChar(30), TEAM_CODES[task.team])
       .input('AssignedToUserId', sql.Int, assignedToUserId)
@@ -694,16 +778,16 @@ async function saveTasks(tx: MariaDbTransaction, postBookingId: number, caseItem
       taskRequest.input('TaskId', sql.Int, task.id);
       await taskRequest.query(`
         UPDATE PostBookingTasks
-        SET TaskType=:TaskType,AssignedTeam=:AssignedTeam,AssignedToUserId=:AssignedToUserId,
+        SET TaskType=:TaskType,FlightLegId=:FlightLegId,AssignedTeam=:AssignedTeam,AssignedToUserId=:AssignedToUserId,
             AssignedAt=:AssignedAt,StartedAt=:StartedAt,CompletedAt=:CompletedAt,TaskStatus=:TaskStatus
         WHERE TaskId=:TaskId AND PostBookingId=:PostBookingId;
       `);
     } else {
       await taskRequest.query(`
         INSERT INTO PostBookingTasks
-          (PostBookingId,TaskType,AssignedTeam,AssignedToUserId,AssignedAt,StartedAt,CompletedAt,TaskStatus)
+          (PostBookingId,TaskType,FlightLegId,AssignedTeam,AssignedToUserId,AssignedAt,StartedAt,CompletedAt,TaskStatus)
         VALUES
-          (:PostBookingId,:TaskType,:AssignedTeam,:AssignedToUserId,:AssignedAt,:StartedAt,:CompletedAt,:TaskStatus);
+          (:PostBookingId,:TaskType,:FlightLegId,:AssignedTeam,:AssignedToUserId,:AssignedAt,:StartedAt,:CompletedAt,:TaskStatus);
       `);
     }
   }
@@ -711,6 +795,18 @@ async function saveTasks(tx: MariaDbTransaction, postBookingId: number, caseItem
 
 export const postbookingRouter = Router();
 postbookingRouter.use(requireAuth);
+
+async function ensureCaseIsActive(db: DbPool, postBookingId: number) {
+  const result = await db.execute(
+    'SELECT CaseStatus FROM PostBookings WHERE PostBookingId=:postBookingId LIMIT 1',
+    { postBookingId },
+  );
+  const row = (result[0] as Array<{ CaseStatus: string }>)[0];
+  if (!row) throw new AppError(404, 'Post-Booking case not found.', 'POSTBOOKING_NOT_FOUND');
+  if (row.CaseStatus !== 'Active') {
+    throw new AppError(409, 'Completed or cancelled cases cannot be changed.', 'CASE_TERMINAL');
+  }
+}
 
 postbookingRouter.get('/catalogs', async (_req, res, next) => {
   try {
@@ -732,7 +828,9 @@ postbookingRouter.get('/', async (_req, res, next) => {
   try {
     const result = await withConnection(async (db) => db.query(`
       SELECT pb.PostBookingId,pb.PreBookingId,fn_CaseReference(pb.PostBookingId) AS CaseRef,
-             pb.WorkflowStatus,pb.ApprovedAt,approved.FullName AS ApprovedBy,
+             pb.WorkflowStatus,pb.CaseStatus,pb.CancellationDate,pb.CancellationReason,
+             pb.CancelledBy,pb.CancelledByUserId,cancelled.FullName AS CancelledByName,
+             pb.ApprovedAt,approved.FullName AS ApprovedBy,
              pb.DownPaymentConfirmedAt,paid.FullName AS PaidBy,pb.CreatedAt,
              p.MovementDirection,p.TravelMode,p.TravelPreferences,
              c.ClientId,c.ClientName,c.ClientEmail,c.ClientPhoneNumber,c.ClientAddress
@@ -741,6 +839,7 @@ postbookingRouter.get('/', async (_req, res, next) => {
       JOIN Clients c ON c.ClientId=p.ClientId
       LEFT JOIN Users approved ON approved.UserId=pb.ApprovedByUserId
       LEFT JOIN Users paid ON paid.UserId=pb.DownPaymentConfirmedByUserId
+      LEFT JOIN Users cancelled ON cancelled.UserId=pb.CancelledByUserId
       ORDER BY pb.CreatedAt DESC,pb.PostBookingId DESC;
 
       SELECT p.PetId,p.PreBookingId,p.PetName,p.PetType,b.BreedName,v.VaccineName,pv.Status
@@ -760,7 +859,11 @@ postbookingRouter.get('/', async (_req, res, next) => {
       SELECT jp.JourneyId,jp.PetId FROM JourneyPets jp ORDER BY jp.JourneyId,jp.PetId;
 
       SELECT l.FlightLegId,l.JourneyId,l.LegNumber,l.CarrierName,l.FlightNumber,
-             l.DepartureAirportCode,l.ArrivalAirportCode,l.ScheduledDepartureAt,l.ScheduledArrivalAt
+             l.DepartureAirportCode,l.ArrivalAirportCode,l.ScheduledDepartureAt,l.ScheduledArrivalAt,
+             l.PreviousScheduledDepartureAt,l.PreviousScheduledArrivalAt,l.DisruptionReason,
+             (SELECT e.FlightStatus FROM FlightLegStatusEvents e
+              WHERE e.FlightLegId=l.FlightLegId
+              ORDER BY e.StatusAt DESC,e.FlightLegStatusEventId DESC LIMIT 1) AS FlightStatus
       FROM FlightLegs l ORDER BY l.JourneyId,l.LegNumber;
 
       SELECT d.JourneyId,d.DepartureLocation,d.ArrivalLocation,d.ScheduledDepartureAt,d.ScheduledArrivalAt
@@ -793,10 +896,12 @@ postbookingRouter.get('/', async (_req, res, next) => {
       FROM JourneyReceivers r
       LEFT JOIN DestinationAgents a ON a.AgentId=r.AgentId;
 
-      SELECT t.TaskId,t.PostBookingId,t.TaskType,t.AssignedTeam,t.AssignedToUserId,u.FullName AS AssigneeName,
+      SELECT t.TaskId,t.PostBookingId,t.TaskType,t.FlightLegId,l.LegNumber AS FlightLegNumber,
+             l.FlightNumber AS LinkedFlightNumber,t.AssignedTeam,t.AssignedToUserId,u.FullName AS AssigneeName,
              t.AssignedAt,t.StartedAt,t.CompletedAt,t.TaskStatus
       FROM PostBookingTasks t
       LEFT JOIN Users u ON u.UserId=t.AssignedToUserId
+      LEFT JOIN FlightLegs l ON l.FlightLegId=t.FlightLegId
       ORDER BY t.PostBookingId,t.TaskId;
     `));
     const recordsets = result[0] as unknown as Array<Array<Record<string, unknown>>>;
@@ -824,10 +929,13 @@ postbookingRouter.get('/', async (_req, res, next) => {
 postbookingRouter.post('/:postBookingId/approve', async (req, res, next) => {
   try {
     const postBookingId = idSchema.parse(req.params.postBookingId);
-    await withConnection(async (db) => new sql.Request(db)
-      .input('PostBookingId', sql.Int, postBookingId)
-      .input('ApprovedByUserId', sql.Int, req.authUser!.userId)
-      .execute('usp_ApproveIntake'));
+    await withConnection(async (db) => {
+      await ensureCaseIsActive(db, postBookingId);
+      await new sql.Request(db)
+        .input('PostBookingId', sql.Int, postBookingId)
+        .input('ApprovedByUserId', sql.Int, req.authUser!.userId)
+        .execute('usp_ApproveIntake');
+    });
     sendSuccess(res, { postBookingId }, 200, 'Intake approved');
   } catch (error) {
     next(error);
@@ -837,11 +945,73 @@ postbookingRouter.post('/:postBookingId/approve', async (req, res, next) => {
 postbookingRouter.post('/:postBookingId/confirm-down-payment', requireRole('Accounts'), async (req, res, next) => {
   try {
     const postBookingId = idSchema.parse(req.params.postBookingId);
-    await withConnection(async (db) => new sql.Request(db)
-      .input('PostBookingId', sql.Int, postBookingId)
-      .input('ConfirmedByUserId', sql.Int, req.authUser!.userId)
-      .execute('usp_ConfirmDownPayment'));
+    await withConnection(async (db) => {
+      await ensureCaseIsActive(db, postBookingId);
+      await new sql.Request(db)
+        .input('PostBookingId', sql.Int, postBookingId)
+        .input('ConfirmedByUserId', sql.Int, req.authUser!.userId)
+        .execute('usp_ConfirmDownPayment');
+    });
     sendSuccess(res, { postBookingId }, 200, 'Down payment confirmed');
+  } catch (error) {
+    next(error);
+  }
+});
+
+postbookingRouter.post('/:postBookingId/cancel', async (req, res, next) => {
+  try {
+    const postBookingId = idSchema.parse(req.params.postBookingId);
+    const input = cancellationSchema.parse(req.body);
+    const result = await withConnection(async (db) => db.execute(
+      `UPDATE PostBookings
+       SET CaseStatus='Cancelled',
+           CancellationDate=UTC_TIMESTAMP(0),
+           CancellationReason=:reason,
+           CancelledBy=:cancelledBy,
+           CancelledByUserId=:userId
+       WHERE PostBookingId=:postBookingId AND CaseStatus='Active'`,
+      {
+        postBookingId,
+        reason: input.reason,
+        cancelledBy: input.cancelledBy,
+        userId: req.authUser!.userId,
+      },
+    ));
+    if (Number((result[0] as { affectedRows: number }).affectedRows) !== 1) {
+      const current = await withConnection((db) => db.execute(
+        'SELECT PostBookingId FROM PostBookings WHERE PostBookingId=:postBookingId LIMIT 1',
+        { postBookingId },
+      ));
+      if (!(current[0] as unknown[]).length) {
+        throw new AppError(404, 'Post-Booking case not found.', 'POSTBOOKING_NOT_FOUND');
+      }
+      throw new AppError(409, 'Only active cases can be cancelled.', 'CASE_TERMINAL');
+    }
+    sendSuccess(res, { postBookingId, caseStatus: 'Cancelled' }, 200, 'Case cancelled');
+  } catch (error) {
+    next(error);
+  }
+});
+
+postbookingRouter.post('/:postBookingId/complete', async (req, res, next) => {
+  try {
+    const postBookingId = idSchema.parse(req.params.postBookingId);
+    const result = await withConnection(async (db) => db.execute(
+      `UPDATE PostBookings SET CaseStatus='Completed'
+       WHERE PostBookingId=:postBookingId AND CaseStatus='Active'`,
+      { postBookingId },
+    ));
+    if (Number((result[0] as { affectedRows: number }).affectedRows) !== 1) {
+      const current = await withConnection((db) => db.execute(
+        'SELECT PostBookingId FROM PostBookings WHERE PostBookingId=:postBookingId LIMIT 1',
+        { postBookingId },
+      ));
+      if (!(current[0] as unknown[]).length) {
+        throw new AppError(404, 'Post-Booking case not found.', 'POSTBOOKING_NOT_FOUND');
+      }
+      throw new AppError(409, 'Only active cases can be completed.', 'CASE_TERMINAL');
+    }
+    sendSuccess(res, { postBookingId, caseStatus: 'Completed' }, 200, 'Case completed');
   } catch (error) {
     next(error);
   }
@@ -857,7 +1027,7 @@ postbookingRouter.put('/:postBookingId/modules/:module', async (req, res, next) 
     }
     await withConnection(async (db) => inTransaction(db, async (tx) => {
       await ensureActiveCase(tx, postBookingId);
-      if (module === 'journey') await saveJourneys(tx, postBookingId, caseItem);
+      if (module === 'journey') await saveJourneys(tx, postBookingId, req.authUser!.userId, caseItem);
       if (module === 'moccae') await saveVisits(tx, postBookingId, caseItem);
       if (module === 'checkin') await saveCheckins(tx, caseItem);
       if (module === 'receiver') await saveReceivers(tx, postBookingId, req.authUser!.userId, caseItem);
