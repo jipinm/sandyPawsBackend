@@ -3,6 +3,38 @@ import { ZodError } from 'zod';
 import { AppError } from '../errors/AppError.js';
 import { sendFailure } from '../http/response.js';
 
+export function databaseConstraintFailure(error: unknown) {
+  if (!error || typeof error !== 'object') return null;
+
+  const code = 'code' in error && typeof error.code === 'string' ? error.code : '';
+  const errno = 'errno' in error && typeof error.errno === 'number' ? error.errno : 0;
+  if (code === 'ER_CHECK_CONSTRAINT_VIOLATED' || errno === 4025) {
+    return {
+      status: 422,
+      message: 'The submitted values violate a database rule. Check the selected status and numeric values.',
+    };
+  }
+  if (code === 'ER_DUP_ENTRY' || errno === 1062) {
+    return {
+      status: 409,
+      message: 'A record with these values already exists.',
+    };
+  }
+  if (code === 'ER_NO_REFERENCED_ROW_2' || errno === 1452) {
+    return {
+      status: 422,
+      message: 'A referenced record could not be found. Refresh the available records and try again.',
+    };
+  }
+  if (code === 'ER_ROW_IS_REFERENCED_2' || errno === 1451) {
+    return {
+      status: 409,
+      message: 'This record is still referenced by another record and cannot be changed.',
+    };
+  }
+  return null;
+}
+
 export const errorHandler = (error: unknown, _req: Request, res: Response, _next: NextFunction) => {
   if (error instanceof SyntaxError && 'status' in error && error.status === 400 && 'body' in error) {
     return sendFailure(res, 400, 'Malformed JSON request body');
@@ -15,6 +47,10 @@ export const errorHandler = (error: unknown, _req: Request, res: Response, _next
   }
   if (error instanceof AppError) {
     return sendFailure(res, error.status, error.message);
+  }
+  const constraintFailure = databaseConstraintFailure(error);
+  if (constraintFailure) {
+    return sendFailure(res, constraintFailure.status, constraintFailure.message);
   }
   console.error('Unhandled API error', {
     name: error instanceof Error ? error.name : 'UnknownError',

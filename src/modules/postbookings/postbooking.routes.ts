@@ -9,6 +9,13 @@ import { temporaryLegNumbers } from './flightLegOrder.js';
 const idSchema = z.coerce.number().int().positive();
 const dateSchema = z.string().max(40).optional().default('');
 const text = (max: number) => z.string().max(max).optional().default('');
+const flightLookupSchema = z.object({
+  mode: z.enum(['cabin', 'baggage', 'cargo', 'jet']),
+  reference: z.string().trim().min(1).max(50),
+  origin: z.string().trim().regex(/^[A-Za-z]{3}$/).optional().default(''),
+  destination: z.string().trim().regex(/^[A-Za-z]{3}$/).optional().default(''),
+  departureDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional().default(''),
+});
 
 const outcomeSchema = z.object({
   approval: z.enum(['Pending', 'Approved', 'Not approved']),
@@ -819,6 +826,103 @@ postbookingRouter.get('/catalogs', async (_req, res, next) => {
     const recordsets = result[0] as unknown as Array<Array<Record<string, unknown>>>;
     if (recordsets.length !== 3) throw new Error('Post-Booking catalogs returned an incomplete response.');
     sendSuccess(res, { staff: recordsets[0], agents: recordsets[1], holidays: recordsets[2] });
+  } catch (error) {
+    next(error);
+  }
+});
+
+postbookingRouter.get('/flights', async (req, res, next) => {
+  try {
+    const input = flightLookupSchema.parse(req.query);
+    const reference = input.reference.replace(/[\s-]+/g, '').toUpperCase();
+    if (!reference) {
+      throw new AppError(422, 'Enter a flight number, passenger ticket number, or AWB.', 'FLIGHT_REFERENCE_REQUIRED');
+    }
+
+    const result = await withConnection((db) => db.execute(`
+      /* POSTBOOKING_FLIGHT_LOOKUP */
+      SELECT j.JourneyId,j.DestinationCountryCode,j.DestinationCity,j.DestinationTimeZone,
+             j.OriginAirportCode,j.FinalDestinationAirportCode,j.AirWaybillNumber,j.PassengerTicketNumber,
+             l.FlightLegId,l.LegNumber,l.CarrierName,l.FlightNumber,
+             l.DepartureAirportCode,l.ArrivalAirportCode,l.ScheduledDepartureAt,l.ScheduledArrivalAt,
+             (SELECT MAX(lastLeg.LegNumber) FROM FlightLegs lastLeg
+              WHERE lastLeg.JourneyId=j.JourneyId) AS LastLegNumber
+      FROM ExportJourneys j
+      JOIN FlightLegs l ON l.JourneyId=j.JourneyId
+      WHERE j.JourneyId IN (
+        SELECT candidate.JourneyId
+        FROM ExportJourneys candidate
+        WHERE EXISTS (
+          SELECT 1
+          FROM FlightLegs matchedLeg
+          WHERE matchedLeg.JourneyId=candidate.JourneyId
+            AND (
+              (:mode='cargo'
+                AND UPPER(REPLACE(REPLACE(COALESCE(candidate.AirWaybillNumber,''),' ',''),'-',''))=:reference)
+              OR (:mode<>'cargo' AND (
+                UPPER(REPLACE(REPLACE(COALESCE(matchedLeg.FlightNumber,''),' ',''),'-',''))=:reference
+                OR UPPER(REPLACE(REPLACE(COALESCE(candidate.PassengerTicketNumber,''),' ',''),'-',''))=:reference
+              ))
+            )
+        )
+          AND (:origin='' OR candidate.OriginAirportCode=:origin)
+          AND (:destination='' OR candidate.FinalDestinationAirportCode=:destination)
+          AND (:departureDate='' OR EXISTS (
+            SELECT 1 FROM FlightLegs firstLeg
+            WHERE firstLeg.JourneyId=candidate.JourneyId
+              AND firstLeg.LegNumber=(
+                SELECT MIN(firstNumber.LegNumber)
+                FROM FlightLegs firstNumber
+                WHERE firstNumber.JourneyId=candidate.JourneyId
+              )
+              AND DATE(DATE_ADD(firstLeg.ScheduledDepartureAt, INTERVAL 4 HOUR))=:departureDate
+          ))
+        ORDER BY candidate.JourneyId DESC
+        LIMIT 10
+      )
+      ORDER BY j.JourneyId,l.LegNumber;
+    `, {
+      mode: input.mode,
+      reference,
+      origin: input.origin.toUpperCase(),
+      destination: input.destination.toUpperCase(),
+      departureDate: input.departureDate,
+    }));
+
+    const rows = result[0] as Array<Record<string, unknown>>;
+    const journeys = new Map<number, Record<string, unknown> & { legs: Array<Record<string, unknown>> }>();
+    for (const row of rows) {
+      const journeyId = Number(row.JourneyId);
+      let journey = journeys.get(journeyId);
+      if (!journey) {
+        journey = {
+          journeyId,
+          countryCode: row.DestinationCountryCode,
+          city: row.DestinationCity,
+          timeZone: row.DestinationTimeZone,
+          originAirportCode: row.OriginAirportCode,
+          finalDestinationAirportCode: row.FinalDestinationAirportCode,
+          airWaybillNumber: row.AirWaybillNumber,
+          passengerTicketNumber: row.PassengerTicketNumber,
+          legs: [],
+        };
+        journeys.set(journeyId, journey);
+      }
+      journey.legs.push({
+        flightLegId: row.FlightLegId,
+        legNumber: row.LegNumber,
+        carrierName: row.CarrierName,
+        flightNumber: row.FlightNumber,
+        departureAirportCode: row.DepartureAirportCode,
+        arrivalAirportCode: row.ArrivalAirportCode,
+        scheduledDepartureAt: row.ScheduledDepartureAt,
+        scheduledArrivalAt: row.ScheduledArrivalAt,
+        departureTimeZone: Number(row.LegNumber) === 1 ? 'Asia/Dubai' : null,
+        arrivalTimeZone: Number(row.LegNumber) === Number(row.LastLegNumber) ? row.DestinationTimeZone : null,
+      });
+    }
+
+    sendSuccess(res, { items: [...journeys.values()] });
   } catch (error) {
     next(error);
   }

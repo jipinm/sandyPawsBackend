@@ -11,7 +11,7 @@ import {
   registerLatestTokenSession,
 } from './shared/auth/tokenSessionStore.js';
 
-const { mockUsers, mockSqlStatements } = vi.hoisted(() => ({
+const { mockUsers, mockSqlStatements, mockSqlParams, mockFlightLookupRows } = vi.hoisted(() => ({
   mockUsers: new Map<number, {
     UserId: number;
     FullName: string;
@@ -21,11 +21,15 @@ const { mockUsers, mockSqlStatements } = vi.hoisted(() => ({
     IsActive: number;
   }>(),
   mockSqlStatements: [] as string[],
+  mockSqlParams: [] as Array<Record<string, unknown>>,
+  mockFlightLookupRows: [] as Array<Record<string, unknown>>,
 }));
 
 vi.mock('./shared/db/pool.js', () => {
   const execute = async (sql: string, params: Record<string, unknown> = {}) => {
     mockSqlStatements.push(sql);
+    mockSqlParams.push(params);
+    if (sql.includes('POSTBOOKING_FLIGHT_LOOKUP')) return [mockFlightLookupRows, []];
     if (sql.includes('WHERE Email=:email')) {
       const email = String(params.email).toLowerCase();
       const row = [...mockUsers.values()].find((user) => user.Email.toLowerCase() === email);
@@ -120,6 +124,8 @@ afterEach(() => {
   invalidateUserTokens(42);
   mockUsers.clear();
   mockSqlStatements.length = 0;
+  mockSqlParams.length = 0;
+  mockFlightLookupRows.length = 0;
 });
 
 describe('API authentication and response envelope', () => {
@@ -134,6 +140,94 @@ describe('API authentication and response envelope', () => {
       responseMessage: expect.any(String),
       responseData: { status: 'ok' },
     });
+
+  });
+
+  it('looks up existing journey legs from MariaDB using normalized parameter values', async () => {
+    mockFlightLookupRows.push(
+      {
+        JourneyId: 55,
+        DestinationCountryCode: 'GB',
+        DestinationCity: 'London',
+        DestinationTimeZone: 'Europe/London',
+        OriginAirportCode: 'DXB',
+        FinalDestinationAirportCode: 'LHR',
+        AirWaybillNumber: '000-12345675',
+        PassengerTicketNumber: null,
+        FlightLegId: 81,
+        LegNumber: 1,
+        LastLegNumber: 2,
+        CarrierName: 'Test Cargo',
+        FlightNumber: 'SP101',
+        DepartureAirportCode: 'DXB',
+        ArrivalAirportCode: 'CDG',
+        ScheduledDepartureAt: '2027-01-01T06:00:00.000Z',
+        ScheduledArrivalAt: '2027-01-01T10:30:00.000Z',
+      },
+      {
+        JourneyId: 55,
+        DestinationCountryCode: 'GB',
+        DestinationCity: 'London',
+        DestinationTimeZone: 'Europe/London',
+        OriginAirportCode: 'DXB',
+        FinalDestinationAirportCode: 'LHR',
+        AirWaybillNumber: '000-12345675',
+        PassengerTicketNumber: null,
+        FlightLegId: 82,
+        LegNumber: 2,
+        LastLegNumber: 2,
+        CarrierName: 'Test Cargo',
+        FlightNumber: 'SP202',
+        DepartureAirportCode: 'CDG',
+        ArrivalAirportCode: 'LHR',
+        ScheduledDepartureAt: '2027-01-01T13:05:00.000Z',
+        ScheduledArrivalAt: '2027-01-01T13:30:00.000Z',
+      },
+    );
+    const accessToken = registerTestAccessToken({
+      userId: 7,
+      email: 'operations@sandypaws.example',
+      role: 'Operations',
+      name: 'Operations Tester',
+    });
+
+    const response = await fetch(
+      `${baseUrl}/api/v1/postbookings/flights?mode=cargo&reference=000-12345675&origin=DXB&destination=LHR&departureDate=2027-01-01`,
+      { headers: { Authorization: `Bearer ${accessToken}` } },
+    );
+    const body = await response.json();
+
+    expect(response.status).toBe(200);
+    expect(body.responseData.items).toHaveLength(1);
+    expect(body.responseData.items[0].legs).toHaveLength(2);
+    expect(body.responseData.items[0].legs[0].departureTimeZone).toBe('Asia/Dubai');
+    expect(body.responseData.items[0].legs[1].arrivalTimeZone).toBe('Europe/London');
+    const lookupIndex = mockSqlStatements.findIndex((sql) => sql.includes('POSTBOOKING_FLIGHT_LOOKUP'));
+    expect(lookupIndex).toBeGreaterThanOrEqual(0);
+    expect(mockSqlParams[lookupIndex]).toEqual({
+      mode: 'cargo',
+      reference: '00012345675',
+      origin: 'DXB',
+      destination: 'LHR',
+      departureDate: '2027-01-01',
+    });
+    expect(mockSqlStatements[lookupIndex]).not.toContain('000-12345675');
+  });
+
+  it('rejects malformed flight lookup filters before SQL access', async () => {
+    const accessToken = registerTestAccessToken({
+      userId: 7,
+      email: 'operations@sandypaws.example',
+      role: 'Operations',
+      name: 'Operations Tester',
+    });
+    const response = await fetch(
+      `${baseUrl}/api/v1/postbookings/flights?mode=land&reference=SP101`,
+      { headers: { Authorization: `Bearer ${accessToken}` } },
+    );
+
+    expect(response.status).toBe(422);
+    expect(mockSqlStatements.some((statement) => statement.includes('POSTBOOKING_FLIGHT_LOOKUP'))).toBe(false);
   });
 
   it('allows only configured CORS origins and includes credentials support', async () => {
