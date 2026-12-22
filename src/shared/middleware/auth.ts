@@ -32,7 +32,7 @@ export const requireAuth = async (req: Request, _res: Response, next: NextFuncti
 
   try {
     const result = await withConnection((db) => db.execute(
-      'SELECT IsActive FROM Users WHERE UserId=:userId LIMIT 1',
+      'SELECT IsActive FROM users WHERE UserId=:userId LIMIT 1',
       { userId: user.userId },
     ));
     const row = (result[0] as Array<{ IsActive: number | boolean }>)[0];

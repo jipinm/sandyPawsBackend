@@ -51,7 +51,7 @@ try {
     const passwordHash = await argon2.hash(qaUser.password);
     const isActive = qaUser.role === 'Supervisor' ? 0 : 1;
     await connection.execute(
-      `INSERT INTO Users
+      `INSERT INTO users
         (FullName,Email,PasswordHash,Department,Role,IsActive)
        VALUES
         (:name,:email,:passwordHash,'QA',:role,:isActive)
@@ -71,7 +71,7 @@ try {
     );
 
     const [rows] = await connection.execute(
-      'SELECT UserId FROM Users WHERE Email=:email LIMIT 1',
+      'SELECT UserId FROM users WHERE Email=:email LIMIT 1',
       { email: qaUser.email },
     );
     const row = (rows as Array<{ UserId: number }>)[0];
@@ -84,7 +84,7 @@ try {
 
   let clientId: number;
   const [existingClientRows] = await connection.execute(
-    'SELECT ClientId FROM Clients WHERE ClientEmail=:email LIMIT 1',
+    'SELECT ClientId FROM clients WHERE ClientEmail=:email LIMIT 1',
     { email: 'qa-manager@sandypaws.qa' },
   );
   const existingClient = (existingClientRows as Array<{ ClientId: number }>)[0];
@@ -92,7 +92,7 @@ try {
     clientId = existingClient.ClientId;
   } else {
     const [clientResult] = await connection.execute(
-      `INSERT INTO Clients
+      `INSERT INTO clients
         (ClientName,ClientAddress,ClientPhoneNumber,ClientEmail,CreatedByUserId)
        VALUES
         ('Manager QA Client','Hostinger QA Address','+971500000001','qa-manager@sandypaws.qa',:accountsUserId)`,
@@ -103,7 +103,7 @@ try {
 
   let preBookingId: number;
   const [existingPreRows] = await connection.execute(
-    `SELECT PreBookingId FROM PreBookings
+    `SELECT PreBookingId FROM prebookings
      WHERE ClientId=:clientId AND MovementDirection='Export'
      ORDER BY PreBookingId DESC LIMIT 1`,
     { clientId },
@@ -113,7 +113,7 @@ try {
     preBookingId = existingPre.PreBookingId;
   } else {
     const [preResult] = await connection.execute(
-      `INSERT INTO PreBookings
+      `INSERT INTO prebookings
         (ClientId,CreatedByUserId,NumberOfPets,MovementDirection,TravelMode,TravelPreferences)
        VALUES
         (:clientId,:accountsUserId,1,'Export','InCabin','Hostinger Manager QA staging booking')`,
@@ -124,7 +124,7 @@ try {
 
   let postBookingId: number;
   const [existingPostRows] = await connection.execute(
-    'SELECT PostBookingId FROM PostBookings WHERE PreBookingId=:preBookingId LIMIT 1',
+    'SELECT PostBookingId FROM postbookings WHERE PreBookingId=:preBookingId LIMIT 1',
     { preBookingId },
   );
   const existingPost = (existingPostRows as Array<{ PostBookingId: number }>)[0];
@@ -132,7 +132,7 @@ try {
     postBookingId = existingPost.PostBookingId;
   } else {
     const [postResult] = await connection.execute(
-      `INSERT INTO PostBookings
+      `INSERT INTO postbookings
         (PreBookingId,WorkflowStatus,ApprovedByUserId,ApprovedAt)
        VALUES
         (:preBookingId,'AwaitingDownPayment',:accountsUserId,UTC_TIMESTAMP(3))`,
@@ -142,7 +142,7 @@ try {
   }
 
   await connection.execute(
-    `UPDATE PostBookings
+    `UPDATE postbookings
      SET WorkflowStatus='AwaitingDownPayment',
          ApprovedByUserId=:accountsUserId,
          ApprovedAt=COALESCE(ApprovedAt,UTC_TIMESTAMP(3)),
@@ -153,11 +153,11 @@ try {
   );
 
   await connection.execute(
-    `INSERT INTO PostBookingTasks
+    `INSERT INTO postbookingtasks
       (PostBookingId,TaskType,AssignedTeam,TaskStatus)
      SELECT :postBookingId,'Payment confirmation','Accounts','Queued'
      WHERE NOT EXISTS (
-       SELECT 1 FROM PostBookingTasks
+       SELECT 1 FROM postbookingtasks
        WHERE PostBookingId=:postBookingId
          AND TaskType='Payment confirmation'
          AND TaskStatus<> 'Completed'

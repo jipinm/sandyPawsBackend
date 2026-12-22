@@ -23,9 +23,9 @@ const pool = mysql.createPool({
 });
 const hash = await argon2.hash(demoPassword);
 await pool.execute(
-  `INSERT INTO Users (FullName,Email,PasswordHash,Department,\`Role\`)
+  `INSERT INTO users (FullName,Email,PasswordHash,Department,\`Role\`)
    SELECT 'Demo Supervisor', :email, :passwordHash, 'Operations', 'Supervisor'
-   WHERE NOT EXISTS (SELECT 1 FROM Users WHERE Email=:email)`,
+   WHERE NOT EXISTS (SELECT 1 FROM users WHERE Email=:email)`,
   { email, passwordHash: hash },
 );
 await pool.end();

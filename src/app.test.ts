@@ -42,7 +42,7 @@ vi.mock('./shared/db/pool.js', () => {
       }
       return [row ? [row] : [], []];
     }
-    if (sql.includes('UPDATE Users SET PasswordHash=:passwordHash')) {
+    if (sql.includes('UPDATE users SET PasswordHash=:passwordHash')) {
       const row = mockUsers.get(Number(params.userId));
       if (row) row.PasswordHash = String(params.passwordHash);
     }
@@ -484,6 +484,7 @@ describe('API authentication and response envelope', () => {
   it('keeps email/password login and rotates tokens without SQL token-table access', async () => {
     const login = await createTestLogin();
     expect(login.response.status).toBe(200);
+    expect(mockSqlStatements.some((sql) => sql.includes('FROM users WHERE Email=:email'))).toBe(true);
     expect(login.body.responseData).toMatchObject({
       token_type: 'Bearer',
       expires_in: 900,

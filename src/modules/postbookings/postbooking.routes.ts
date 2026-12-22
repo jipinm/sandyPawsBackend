@@ -194,7 +194,7 @@ async function inTransaction<T>(db: DbPool, operation: (tx: MariaDbTransaction) 
 async function ensureActiveCase(tx: MariaDbTransaction, postBookingId: number) {
   const result = await new sql.Request(tx)
     .input('PostBookingId', sql.Int, postBookingId)
-    .query('SELECT WorkflowStatus,CaseStatus FROM PostBookings WHERE PostBookingId=@PostBookingId');
+    .query('SELECT WorkflowStatus,CaseStatus FROM postbookings WHERE PostBookingId=@PostBookingId');
   const row = result.recordset[0];
   if (!row) throw new AppError(404, 'Post-Booking case not found.', 'POSTBOOKING_NOT_FOUND');
   if (row.CaseStatus !== 'Active') {
@@ -290,7 +290,7 @@ async function saveJourneys(
     if (journey.id) {
       journeyRequest.input('JourneyIdParam', sql.Int, journey.id);
       const result = await journeyRequest.query(`
-        UPDATE ExportJourneys
+        UPDATE exportjourneys
         SET PlannedTravelMonth=:PlannedTravelMonth,PlannedTravelYear=:PlannedTravelYear,
             OriginAirportCode=:OriginAirportCode,FinalDestinationAirportCode=:FinalDestinationAirportCode,
             DestinationCountryCode=:DestinationCountryCode,DestinationCity=:DestinationCity,
@@ -303,7 +303,7 @@ async function saveJourneys(
     } else {
       journeyRequest.input('JourneyIdParam', sql.Int, null);
       const result = await journeyRequest.query(`
-        INSERT INTO ExportJourneys
+        INSERT INTO exportjourneys
           (PostBookingId,PlannedTravelMonth,PlannedTravelYear,OriginAirportCode,FinalDestinationAirportCode,
            DestinationCountryCode,DestinationCity,DestinationTimeZone,PassengerTicketNumber,AirWaybillNumber,
            CargoFlightType,LandVehicleType)
@@ -318,25 +318,25 @@ async function saveJourneys(
     if (!desiredPetIds.length) throw new AppError(422, 'Select at least one pet for each journey.', 'JOURNEY_NEEDS_PET');
     const existingPets = await new sql.Request(tx)
       .input('JourneyId', sql.Int, journeyId)
-      .query('SELECT JourneyPetId,PetId FROM JourneyPets WHERE JourneyId=@JourneyId');
+      .query('SELECT JourneyPetId,PetId FROM journeypets WHERE JourneyId=@JourneyId');
     for (const current of existingPets.recordset as Array<{ JourneyPetId: number; PetId: number }>) {
       if (desiredPetIds.includes(current.PetId)) continue;
       const transfer = await new sql.Request(tx)
         .input('JourneyPetId', sql.Int, current.JourneyPetId)
-        .query('SELECT AirportTransferPetId FROM AirportTransferPets WHERE JourneyPetId=@JourneyPetId LIMIT 1');
+        .query('SELECT AirportTransferPetId FROM airporttransferpets WHERE JourneyPetId=@JourneyPetId LIMIT 1');
       if (transfer.recordset.length) {
         throw new AppError(409, 'A pet assigned to an airport transfer cannot be removed from its journey.', 'PET_ON_TRANSFER');
       }
       await new sql.Request(tx)
         .input('JourneyPetId', sql.Int, current.JourneyPetId)
-        .query('DELETE FROM JourneyPets WHERE JourneyPetId=@JourneyPetId');
+        .query('DELETE FROM journeypets WHERE JourneyPetId=@JourneyPetId');
     }
     for (const petId of desiredPetIds) {
       await new sql.Request(tx)
         .input('JourneyId', sql.Int, journeyId)
         .input('PetId', sql.Int, petId)
         .query(`
-          INSERT IGNORE INTO JourneyPets (JourneyId,PetId) VALUES (:JourneyId,:PetId);
+          INSERT IGNORE INTO journeypets (JourneyId,PetId) VALUES (:JourneyId,:PetId);
         `);
     }
 
@@ -344,10 +344,10 @@ async function saveJourneys(
       .input('JourneyId', sql.Int, journeyId)
       .query(`
         SELECT l.FlightLegId,l.LegNumber,l.ScheduledDepartureAt,l.ScheduledArrivalAt,
-               (SELECT e.FlightStatus FROM FlightLegStatusEvents e
+               (SELECT e.FlightStatus FROM flightlegstatusevents e
                 WHERE e.FlightLegId=l.FlightLegId
                 ORDER BY e.StatusAt DESC,e.FlightLegStatusEventId DESC LIMIT 1) AS FlightStatus
-        FROM FlightLegs l WHERE l.JourneyId=@JourneyId
+        FROM flightlegs l WHERE l.JourneyId=@JourneyId
       `);
     const storedLegs = existingLegs.recordset as Array<{
       FlightLegId: number;
@@ -369,19 +369,19 @@ async function saveJourneys(
     for (const existing of removedLegs) {
       const linkedTask = await new sql.Request(tx)
         .input('FlightLegId', sql.Int, existing.FlightLegId)
-        .query('SELECT TaskId FROM PostBookingTasks WHERE FlightLegId=@FlightLegId LIMIT 1');
+        .query('SELECT TaskId FROM postbookingtasks WHERE FlightLegId=@FlightLegId LIMIT 1');
       if (linkedTask.recordset.length) {
         throw new AppError(409, 'A flight leg with linked follow-up tasks cannot be removed.', 'FLIGHT_LEG_HAS_TASKS');
       }
       const status = await new sql.Request(tx)
         .input('FlightLegId', sql.Int, existing.FlightLegId)
-        .query('SELECT FlightLegStatusEventId FROM FlightLegStatusEvents WHERE FlightLegId=@FlightLegId LIMIT 1');
+        .query('SELECT FlightLegStatusEventId FROM flightlegstatusevents WHERE FlightLegId=@FlightLegId LIMIT 1');
       if (status.recordset.length) {
         throw new AppError(409, 'A flight leg with status history cannot be removed.', 'FLIGHT_LEG_HAS_STATUS_HISTORY');
       }
       await new sql.Request(tx)
         .input('FlightLegId', sql.Int, existing.FlightLegId)
-        .query('DELETE FROM FlightLegs WHERE FlightLegId=@FlightLegId');
+        .query('DELETE FROM flightlegs WHERE FlightLegId=@FlightLegId');
     }
 
     const retainedLegs = storedLegs.filter((leg) => retainedLegIds.has(leg.FlightLegId));
@@ -399,7 +399,7 @@ async function saveJourneys(
         .input('JourneyId', sql.Int, journeyId)
         .input('LegNumber', sql.SmallInt, temporaryNumbers[index])
         .query(`
-          UPDATE FlightLegs SET LegNumber=:LegNumber
+          UPDATE flightlegs SET LegNumber=:LegNumber
           WHERE FlightLegId=:FlightLegId AND JourneyId=:JourneyId;
         `);
     }
@@ -430,7 +430,7 @@ async function saveJourneys(
       let savedFlightLegId = leg.id;
       if (leg.id) {
         await legRequest.query(`
-          UPDATE FlightLegs
+          UPDATE flightlegs
           SET LegNumber=:LegNumber,CarrierName=:CarrierName,FlightNumber=:FlightNumber,
               DepartureAirportCode=:DepartureAirportCode,ArrivalAirportCode=:ArrivalAirportCode,
               PreviousScheduledDepartureAt=CASE
@@ -445,7 +445,7 @@ async function saveJourneys(
         `);
       } else {
         const insertedLeg = await legRequest.query(`
-          INSERT INTO FlightLegs
+          INSERT INTO flightlegs
             (JourneyId,LegNumber,CarrierName,FlightNumber,DepartureAirportCode,ArrivalAirportCode,ScheduledDepartureAt,ScheduledArrivalAt)
           VALUES
             (:JourneyId,:LegNumber,:CarrierName,:FlightNumber,:DepartureAirportCode,:ArrivalAirportCode,:ScheduledDepartureAt,:ScheduledArrivalAt);
@@ -459,7 +459,7 @@ async function saveJourneys(
           .input('FlightStatus', sql.VarChar(30), leg.flightStatus)
           .input('RecordedByUserId', sql.Int, userId)
           .query(`
-            INSERT INTO FlightLegStatusEvents (FlightLegId,FlightStatus,StatusAt,Source,RecordedByUserId)
+            INSERT INTO flightlegstatusevents (FlightLegId,FlightStatus,StatusAt,Source,RecordedByUserId)
             VALUES (:FlightLegId,:FlightStatus,UTC_TIMESTAMP(0),'Operator',:RecordedByUserId);
           `);
       }
@@ -473,7 +473,7 @@ async function saveJourneys(
         .input('ScheduledDepartureAt', sql.DateTimeOffset(0), asDate(journey.roadDepart))
         .input('ScheduledArrivalAt', sql.DateTimeOffset(0), asDate(journey.roadArrive));
       await landRequest.query(`
-        INSERT INTO LandTransportDetails
+        INSERT INTO landtransportdetails
           (JourneyId,DepartureLocation,ArrivalLocation,ScheduledDepartureAt,ScheduledArrivalAt)
         VALUES
           (:JourneyId,:DepartureLocation,:ArrivalLocation,:ScheduledDepartureAt,:ScheduledArrivalAt)
@@ -515,7 +515,7 @@ async function saveVisits(tx: MariaDbTransaction, postBookingId: number, caseIte
     if (visit.id) {
       visitRequest.input('MoccaeVisitIdParam', sql.Int, visit.id);
       await visitRequest.query(`
-        UPDATE MoccaeVisits
+        UPDATE moccaevisits
         SET TaskId=:TaskId,VisitArrangement=:VisitArrangement,ClientConfirmationStatus=:ClientConfirmationStatus,
             ScheduledAt=:ScheduledAt,PickupAddress=:PickupAddress,ReturnAddress=:ReturnAddress,
             ActualPetPickupAt=:ActualPetPickupAt,ActualPetReturnedAt=:ActualPetReturnedAt,
@@ -525,7 +525,7 @@ async function saveVisits(tx: MariaDbTransaction, postBookingId: number, caseIte
       visitId = visit.id;
     } else {
       const visitResult = await visitRequest.query(`
-        INSERT INTO MoccaeVisits
+        INSERT INTO moccaevisits
           (PostBookingId,TaskId,VisitArrangement,ClientConfirmationStatus,ScheduledAt,PickupAddress,ReturnAddress,
            ActualPetPickupAt,ActualPetReturnedAt,ClientArrivedAt,ClientExitedAt)
         VALUES
@@ -538,12 +538,12 @@ async function saveVisits(tx: MariaDbTransaction, postBookingId: number, caseIte
       .map(([index, outcome]) => ({ petId: petIdAt(caseItem, index), outcome }));
     const existing = await new sql.Request(tx)
       .input('MoccaeVisitId', sql.Int, visitId)
-      .query('SELECT MoccaeVisitPetId,PetId FROM MoccaeVisitPets WHERE MoccaeVisitId=@MoccaeVisitId');
+      .query('SELECT MoccaeVisitPetId,PetId FROM moccaevisitpets WHERE MoccaeVisitId=@MoccaeVisitId');
     for (const current of existing.recordset as Array<{ MoccaeVisitPetId: number; PetId: number }>) {
       if (!desired.some((item) => item.petId === current.PetId)) {
         await new sql.Request(tx)
           .input('MoccaeVisitPetId', sql.Int, current.MoccaeVisitPetId)
-          .query('DELETE FROM MoccaeVisitPets WHERE MoccaeVisitPetId=@MoccaeVisitPetId');
+          .query('DELETE FROM moccaevisitpets WHERE MoccaeVisitPetId=@MoccaeVisitPetId');
       }
     }
     for (const { petId, outcome } of desired) {
@@ -560,7 +560,7 @@ async function saveVisits(tx: MariaDbTransaction, postBookingId: number, caseIte
         .input('DecisionAt', sql.DateTimeOffset(0), decision)
         .input('Notes', sql.NVarChar(500), outcome.inspectionNotes || null)
         .query(`
-          INSERT INTO MoccaeVisitPets
+          INSERT INTO moccaevisitpets
             (MoccaeVisitId,PetId,InspectionCompletedAt,ApprovalStatus,DecisionAt,Notes)
           VALUES
             (:MoccaeVisitId,:PetId,:InspectionCompletedAt,:ApprovalStatus,:DecisionAt,:Notes)
@@ -593,7 +593,7 @@ async function saveCheckins(tx: MariaDbTransaction, caseItem: z.infer<typeof cas
           ? 'ClientSelfCheckIn'
           : null);
     await checkinRequest.query(`
-      INSERT INTO FlightDayCheckIns
+      INSERT INTO flightdaycheckins
         (JourneyId,ClientConfirmationStatus,ClientConfirmedAt,AirportAssistanceRequired,TaxiRequired,CargoCheckInChoice)
       VALUES
         (:JourneyId,:ClientConfirmationStatus,:ClientConfirmedAt,:AirportAssistanceRequired,:TaxiRequired,:CargoCheckInChoice)
@@ -603,7 +603,7 @@ async function saveCheckins(tx: MariaDbTransaction, caseItem: z.infer<typeof cas
         CargoCheckInChoice=VALUES(CargoCheckInChoice);
     `);
     const checkinResult = await checkinRequest.query(
-      'SELECT FlightDayCheckInId FROM FlightDayCheckIns WHERE JourneyId=:JourneyId',
+      'SELECT FlightDayCheckInId FROM flightdaycheckins WHERE JourneyId=:JourneyId',
     );
     const checkinId = checkinResult.recordset[0]?.FlightDayCheckInId as number | undefined;
     if (!checkinId) throw new Error('The flight-day check-in was not saved.');
@@ -613,14 +613,14 @@ async function saveCheckins(tx: MariaDbTransaction, caseItem: z.infer<typeof cas
       : checkin.taxi === 'Yes';
     const existingTransfers = await new sql.Request(tx)
       .input('FlightDayCheckInId', sql.Int, checkinId)
-      .query('SELECT AirportTransferId FROM AirportTransfers WHERE FlightDayCheckInId=@FlightDayCheckInId');
+      .query('SELECT AirportTransferId FROM airporttransfers WHERE FlightDayCheckInId=@FlightDayCheckInId');
     if (!hasTransfer) {
       for (const transfer of existingTransfers.recordset as Array<{ AirportTransferId: number }>) {
         await new sql.Request(tx)
           .input('AirportTransferId', sql.Int, transfer.AirportTransferId)
           .query(`
-            DELETE FROM AirportTransferPets WHERE AirportTransferId=@AirportTransferId;
-            DELETE FROM AirportTransfers WHERE AirportTransferId=@AirportTransferId;
+            DELETE FROM airporttransferpets WHERE AirportTransferId=@AirportTransferId;
+            DELETE FROM airporttransfers WHERE AirportTransferId=@AirportTransferId;
           `);
       }
       continue;
@@ -650,7 +650,7 @@ async function saveCheckins(tx: MariaDbTransaction, caseItem: z.infer<typeof cas
     if (existingTransferId) {
       transferRequest.input('AirportTransferId', sql.Int, existingTransferId);
       await transferRequest.query(`
-        UPDATE AirportTransfers
+        UPDATE airporttransfers
         SET TransferType=:TransferType,TaskId=:TaskId,ScheduledPickupAt=:ScheduledPickupAt,PickupAddress=:PickupAddress,
             DropOffAirportCode=:DropOffAirportCode,DropOffTerminal=:DropOffTerminal,TravellerCount=:TravellerCount,LuggageCount=:LuggageCount
         WHERE AirportTransferId=:AirportTransferId AND FlightDayCheckInId=:FlightDayCheckInId;
@@ -658,7 +658,7 @@ async function saveCheckins(tx: MariaDbTransaction, caseItem: z.infer<typeof cas
       transferId = existingTransferId;
     } else {
       const transferResult = await transferRequest.query(`
-        INSERT INTO AirportTransfers
+        INSERT INTO airporttransfers
           (FlightDayCheckInId,TransferType,TaskId,ScheduledPickupAt,PickupAddress,DropOffAirportCode,DropOffTerminal,TravellerCount,LuggageCount)
         VALUES
           (:FlightDayCheckInId,:TransferType,:TaskId,:ScheduledPickupAt,:PickupAddress,:DropOffAirportCode,:DropOffTerminal,:TravellerCount,:LuggageCount);
@@ -673,22 +673,22 @@ async function saveCheckins(tx: MariaDbTransaction, caseItem: z.infer<typeof cas
       .input('AirportTransferId', sql.Int, transferId)
       .query(`
         SELECT atp.AirportTransferPetId,jp.PetId
-        FROM AirportTransferPets atp
-        JOIN JourneyPets jp ON jp.JourneyPetId=atp.JourneyPetId
+        FROM airporttransferpets atp
+        JOIN journeypets jp ON jp.JourneyPetId=atp.JourneyPetId
         WHERE atp.AirportTransferId=@AirportTransferId;
       `);
     for (const current of existingPets.recordset as Array<{ AirportTransferPetId: number; PetId: number }>) {
       if (!desired.some((item) => item.petId === current.PetId)) {
         await new sql.Request(tx)
           .input('AirportTransferPetId', sql.Int, current.AirportTransferPetId)
-          .query('DELETE FROM AirportTransferPets WHERE AirportTransferPetId=@AirportTransferPetId');
+          .query('DELETE FROM airporttransferpets WHERE AirportTransferPetId=@AirportTransferPetId');
       }
     }
     for (const item of desired) {
       const journeyPet = await new sql.Request(tx)
         .input('JourneyId', sql.Int, journey.id)
         .input('PetId', sql.Int, item.petId)
-        .query('SELECT JourneyPetId FROM JourneyPets WHERE JourneyId=@JourneyId AND PetId=@PetId');
+        .query('SELECT JourneyPetId FROM journeypets WHERE JourneyId=@JourneyId AND PetId=@PetId');
       const journeyPetId = journeyPet.recordset[0]?.JourneyPetId as number | undefined;
       if (!journeyPetId) throw new AppError(422, 'Transfer pets must be assigned to this journey.', 'PET_NOT_ON_JOURNEY');
       await new sql.Request(tx)
@@ -696,7 +696,7 @@ async function saveCheckins(tx: MariaDbTransaction, caseItem: z.infer<typeof cas
         .input('JourneyPetId', sql.Int, journeyPetId)
         .input('TravelCrateSize', sql.NVarChar(100), item.crate)
         .query(`
-          INSERT INTO AirportTransferPets (AirportTransferId,JourneyPetId,TravelCrateSize)
+          INSERT INTO airporttransferpets (AirportTransferId,JourneyPetId,TravelCrateSize)
           VALUES (:AirportTransferId,:JourneyPetId,:TravelCrateSize)
           ON DUPLICATE KEY UPDATE TravelCrateSize=VALUES(TravelCrateSize);
         `);
@@ -730,7 +730,7 @@ async function saveReceivers(tx: MariaDbTransaction, postBookingId: number, user
       .input('AgentNotifiedOfDepartureAt', sql.DateTimeOffset(0), agentPickup ? asDate(receiver.notifiedAt) : null)
       .input('AvailabilityNotes', sql.NVarChar(500), receiver.availability || null)
       .query(`
-        INSERT INTO JourneyReceivers
+        INSERT INTO journeyreceivers
           (JourneyId,PickupChoice,ReceiverClientId,AgentId,AgentPickupStatus,PickupResponseForArrivalAt,
            AgentRespondedAt,AgentResponseRecordedByUserId,DepartureContactStatus,AgentNotifiedOfDepartureAt,AvailabilityNotes)
         VALUES
@@ -754,8 +754,8 @@ async function saveTasks(tx: MariaDbTransaction, postBookingId: number, caseItem
         .input('FlightLegId', sql.Int, flightLegId)
         .input('PostBookingId', sql.Int, postBookingId)
         .query(`
-          SELECT l.FlightLegId FROM FlightLegs l
-          JOIN ExportJourneys j ON j.JourneyId=l.JourneyId
+          SELECT l.FlightLegId FROM flightlegs l
+          JOIN exportjourneys j ON j.JourneyId=l.JourneyId
           WHERE l.FlightLegId=@FlightLegId AND j.PostBookingId=@PostBookingId
         `);
       if (!leg.recordset.length) {
@@ -784,14 +784,14 @@ async function saveTasks(tx: MariaDbTransaction, postBookingId: number, caseItem
     if (task.id) {
       taskRequest.input('TaskId', sql.Int, task.id);
       await taskRequest.query(`
-        UPDATE PostBookingTasks
+        UPDATE postbookingtasks
         SET TaskType=:TaskType,FlightLegId=:FlightLegId,AssignedTeam=:AssignedTeam,AssignedToUserId=:AssignedToUserId,
             AssignedAt=:AssignedAt,StartedAt=:StartedAt,CompletedAt=:CompletedAt,TaskStatus=:TaskStatus
         WHERE TaskId=:TaskId AND PostBookingId=:PostBookingId;
       `);
     } else {
       await taskRequest.query(`
-        INSERT INTO PostBookingTasks
+        INSERT INTO postbookingtasks
           (PostBookingId,TaskType,FlightLegId,AssignedTeam,AssignedToUserId,AssignedAt,StartedAt,CompletedAt,TaskStatus)
         VALUES
           (:PostBookingId,:TaskType,:FlightLegId,:AssignedTeam,:AssignedToUserId,:AssignedAt,:StartedAt,:CompletedAt,:TaskStatus);
@@ -805,7 +805,7 @@ postbookingRouter.use(requireAuth);
 
 async function ensureCaseIsActive(db: DbPool, postBookingId: number) {
   const result = await db.execute(
-    'SELECT CaseStatus FROM PostBookings WHERE PostBookingId=:postBookingId LIMIT 1',
+    'SELECT CaseStatus FROM postbookings WHERE PostBookingId=:postBookingId LIMIT 1',
     { postBookingId },
   );
   const row = (result[0] as Array<{ CaseStatus: string }>)[0];
@@ -818,10 +818,10 @@ async function ensureCaseIsActive(db: DbPool, postBookingId: number) {
 postbookingRouter.get('/catalogs', async (_req, res, next) => {
   try {
     const result = await withConnection(async (db) => db.query(`
-      SELECT UserId,FullName,Department,Role FROM Users ORDER BY FullName;
-      SELECT AgentId,AgentName,CompanyName,PhoneNumber,Email FROM DestinationAgents ORDER BY AgentName;
+      SELECT UserId,FullName,Department,Role FROM users ORDER BY FullName;
+      SELECT AgentId,AgentName,CompanyName,PhoneNumber,Email FROM destinationagents ORDER BY AgentName;
       SELECT DestinationHolidayId,CountryCode,RegionOrCity,LocalDate,HolidayName
-      FROM DestinationHolidays ORDER BY CountryCode,LocalDate,HolidayName;
+      FROM destinationholidays ORDER BY CountryCode,LocalDate,HolidayName;
     `));
     const recordsets = result[0] as unknown as Array<Array<Record<string, unknown>>>;
     if (recordsets.length !== 3) throw new Error('Post-Booking catalogs returned an incomplete response.');
@@ -845,16 +845,16 @@ postbookingRouter.get('/flights', async (req, res, next) => {
              j.OriginAirportCode,j.FinalDestinationAirportCode,j.AirWaybillNumber,j.PassengerTicketNumber,
              l.FlightLegId,l.LegNumber,l.CarrierName,l.FlightNumber,
              l.DepartureAirportCode,l.ArrivalAirportCode,l.ScheduledDepartureAt,l.ScheduledArrivalAt,
-             (SELECT MAX(lastLeg.LegNumber) FROM FlightLegs lastLeg
+             (SELECT MAX(lastLeg.LegNumber) FROM flightlegs lastLeg
               WHERE lastLeg.JourneyId=j.JourneyId) AS LastLegNumber
-      FROM ExportJourneys j
-      JOIN FlightLegs l ON l.JourneyId=j.JourneyId
+      FROM exportjourneys j
+      JOIN flightlegs l ON l.JourneyId=j.JourneyId
       WHERE j.JourneyId IN (
         SELECT candidate.JourneyId
-        FROM ExportJourneys candidate
+        FROM exportjourneys candidate
         WHERE EXISTS (
           SELECT 1
-          FROM FlightLegs matchedLeg
+          FROM flightlegs matchedLeg
           WHERE matchedLeg.JourneyId=candidate.JourneyId
             AND (
               (:mode='cargo'
@@ -868,11 +868,11 @@ postbookingRouter.get('/flights', async (req, res, next) => {
           AND (:origin='' OR candidate.OriginAirportCode=:origin)
           AND (:destination='' OR candidate.FinalDestinationAirportCode=:destination)
           AND (:departureDate='' OR EXISTS (
-            SELECT 1 FROM FlightLegs firstLeg
+            SELECT 1 FROM flightlegs firstLeg
             WHERE firstLeg.JourneyId=candidate.JourneyId
               AND firstLeg.LegNumber=(
                 SELECT MIN(firstNumber.LegNumber)
-                FROM FlightLegs firstNumber
+                FROM flightlegs firstNumber
                 WHERE firstNumber.JourneyId=candidate.JourneyId
               )
               AND DATE(DATE_ADD(firstLeg.ScheduledDepartureAt, INTERVAL 4 HOUR))=:departureDate
@@ -938,74 +938,74 @@ postbookingRouter.get('/', async (_req, res, next) => {
              pb.DownPaymentConfirmedAt,paid.FullName AS PaidBy,pb.CreatedAt,
              p.MovementDirection,p.TravelMode,p.TravelPreferences,
              c.ClientId,c.ClientName,c.ClientEmail,c.ClientPhoneNumber,c.ClientAddress
-      FROM PostBookings pb
-      JOIN PreBookings p ON p.PreBookingId=pb.PreBookingId
-      JOIN Clients c ON c.ClientId=p.ClientId
-      LEFT JOIN Users approved ON approved.UserId=pb.ApprovedByUserId
-      LEFT JOIN Users paid ON paid.UserId=pb.DownPaymentConfirmedByUserId
-      LEFT JOIN Users cancelled ON cancelled.UserId=pb.CancelledByUserId
+      FROM postbookings pb
+      JOIN prebookings p ON p.PreBookingId=pb.PreBookingId
+      JOIN clients c ON c.ClientId=p.ClientId
+      LEFT JOIN users approved ON approved.UserId=pb.ApprovedByUserId
+      LEFT JOIN users paid ON paid.UserId=pb.DownPaymentConfirmedByUserId
+      LEFT JOIN users cancelled ON cancelled.UserId=pb.CancelledByUserId
       ORDER BY pb.CreatedAt DESC,pb.PostBookingId DESC;
 
       SELECT p.PetId,p.PreBookingId,p.PetName,p.PetType,b.BreedName,v.VaccineName,pv.Status
-      FROM Pets p
-      JOIN PreBookings pre ON pre.PreBookingId=p.PreBookingId
-      JOIN PostBookings pb ON pb.PreBookingId=pre.PreBookingId
-      LEFT JOIN Breeds b ON b.BreedId=p.BreedId
-      LEFT JOIN PetVaccinations pv ON pv.PetId=p.PetId
-      LEFT JOIN Vaccines v ON v.VaccineId=pv.VaccineId
+      FROM pets p
+      JOIN prebookings pre ON pre.PreBookingId=p.PreBookingId
+      JOIN postbookings pb ON pb.PreBookingId=pre.PreBookingId
+      LEFT JOIN breeds b ON b.BreedId=p.BreedId
+      LEFT JOIN petvaccinations pv ON pv.PetId=p.PetId
+      LEFT JOIN vaccines v ON v.VaccineId=pv.VaccineId
       ORDER BY pb.PostBookingId,p.PetId,v.VaccineName;
 
       SELECT j.JourneyId,j.PostBookingId,j.PlannedTravelMonth,j.PlannedTravelYear,j.OriginAirportCode,
              j.FinalDestinationAirportCode,j.DestinationCountryCode,j.DestinationCity,j.DestinationTimeZone,
              j.PassengerTicketNumber,j.AirWaybillNumber,j.CargoFlightType,j.LandVehicleType
-      FROM ExportJourneys j ORDER BY j.PostBookingId,j.JourneyId;
+      FROM exportjourneys j ORDER BY j.PostBookingId,j.JourneyId;
 
-      SELECT jp.JourneyId,jp.PetId FROM JourneyPets jp ORDER BY jp.JourneyId,jp.PetId;
+      SELECT jp.JourneyId,jp.PetId FROM journeypets jp ORDER BY jp.JourneyId,jp.PetId;
 
       SELECT l.FlightLegId,l.JourneyId,l.LegNumber,l.CarrierName,l.FlightNumber,
              l.DepartureAirportCode,l.ArrivalAirportCode,l.ScheduledDepartureAt,l.ScheduledArrivalAt,
              l.PreviousScheduledDepartureAt,l.PreviousScheduledArrivalAt,l.DisruptionReason,
-             (SELECT e.FlightStatus FROM FlightLegStatusEvents e
+             (SELECT e.FlightStatus FROM flightlegstatusevents e
               WHERE e.FlightLegId=l.FlightLegId
               ORDER BY e.StatusAt DESC,e.FlightLegStatusEventId DESC LIMIT 1) AS FlightStatus
-      FROM FlightLegs l ORDER BY l.JourneyId,l.LegNumber;
+      FROM flightlegs l ORDER BY l.JourneyId,l.LegNumber;
 
       SELECT d.JourneyId,d.DepartureLocation,d.ArrivalLocation,d.ScheduledDepartureAt,d.ScheduledArrivalAt
-      FROM LandTransportDetails d;
+      FROM landtransportdetails d;
 
       SELECT v.MoccaeVisitId,v.PostBookingId,v.TaskId,v.VisitArrangement,v.ClientConfirmationStatus,
              v.ScheduledAt,v.PickupAddress,v.ReturnAddress,v.ActualPetPickupAt,v.ActualPetReturnedAt,
              v.ClientArrivedAt,v.ClientExitedAt
-      FROM MoccaeVisits v ORDER BY v.PostBookingId,v.MoccaeVisitId;
+      FROM moccaevisits v ORDER BY v.PostBookingId,v.MoccaeVisitId;
 
       SELECT vp.MoccaeVisitId,vp.PetId,vp.InspectionCompletedAt,vp.ApprovalStatus,vp.DecisionAt,vp.Notes
-      FROM MoccaeVisitPets vp ORDER BY vp.MoccaeVisitId,vp.PetId;
+      FROM moccaevisitpets vp ORDER BY vp.MoccaeVisitId,vp.PetId;
 
       SELECT f.FlightDayCheckInId,f.JourneyId,f.ClientConfirmationStatus,f.ClientConfirmedAt,
              f.AirportAssistanceRequired,f.TaxiRequired,f.CargoCheckInChoice
-      FROM FlightDayCheckIns f ORDER BY f.JourneyId;
+      FROM flightdaycheckins f ORDER BY f.JourneyId;
 
       SELECT t.AirportTransferId,t.FlightDayCheckInId,t.TransferType,t.TaskId,t.ScheduledPickupAt,
              t.PickupAddress,t.DropOffAirportCode,t.DropOffTerminal,t.TravellerCount,t.LuggageCount
-      FROM AirportTransfers t ORDER BY t.FlightDayCheckInId,t.AirportTransferId;
+      FROM airporttransfers t ORDER BY t.FlightDayCheckInId,t.AirportTransferId;
 
       SELECT atp.AirportTransferId,jp.PetId,atp.TravelCrateSize
-      FROM AirportTransferPets atp
-      JOIN JourneyPets jp ON jp.JourneyPetId=atp.JourneyPetId
+      FROM airporttransferpets atp
+      JOIN journeypets jp ON jp.JourneyPetId=atp.JourneyPetId
       ORDER BY atp.AirportTransferId,jp.PetId;
 
       SELECT r.JourneyId,r.PickupChoice,r.ReceiverClientId,r.AgentId,a.AgentName,a.PhoneNumber,a.Email,
              r.AgentPickupStatus,r.PickupResponseForArrivalAt,r.AgentRespondedAt,
              r.DepartureContactStatus,r.AgentNotifiedOfDepartureAt,r.AvailabilityNotes
-      FROM JourneyReceivers r
-      LEFT JOIN DestinationAgents a ON a.AgentId=r.AgentId;
+      FROM journeyreceivers r
+      LEFT JOIN destinationagents a ON a.AgentId=r.AgentId;
 
       SELECT t.TaskId,t.PostBookingId,t.TaskType,t.FlightLegId,l.LegNumber AS FlightLegNumber,
              l.FlightNumber AS LinkedFlightNumber,t.AssignedTeam,t.AssignedToUserId,u.FullName AS AssigneeName,
              t.AssignedAt,t.StartedAt,t.CompletedAt,t.TaskStatus
-      FROM PostBookingTasks t
-      LEFT JOIN Users u ON u.UserId=t.AssignedToUserId
-      LEFT JOIN FlightLegs l ON l.FlightLegId=t.FlightLegId
+      FROM postbookingtasks t
+      LEFT JOIN users u ON u.UserId=t.AssignedToUserId
+      LEFT JOIN flightlegs l ON l.FlightLegId=t.FlightLegId
       ORDER BY t.PostBookingId,t.TaskId;
     `));
     const recordsets = result[0] as unknown as Array<Array<Record<string, unknown>>>;
@@ -1067,7 +1067,7 @@ postbookingRouter.post('/:postBookingId/cancel', async (req, res, next) => {
     const postBookingId = idSchema.parse(req.params.postBookingId);
     const input = cancellationSchema.parse(req.body);
     const result = await withConnection(async (db) => db.execute(
-      `UPDATE PostBookings
+      `UPDATE postbookings
        SET CaseStatus='Cancelled',
            CancellationDate=UTC_TIMESTAMP(0),
            CancellationReason=:reason,
@@ -1083,7 +1083,7 @@ postbookingRouter.post('/:postBookingId/cancel', async (req, res, next) => {
     ));
     if (Number((result[0] as { affectedRows: number }).affectedRows) !== 1) {
       const current = await withConnection((db) => db.execute(
-        'SELECT PostBookingId FROM PostBookings WHERE PostBookingId=:postBookingId LIMIT 1',
+        'SELECT PostBookingId FROM postbookings WHERE PostBookingId=:postBookingId LIMIT 1',
         { postBookingId },
       ));
       if (!(current[0] as unknown[]).length) {
@@ -1101,13 +1101,13 @@ postbookingRouter.post('/:postBookingId/complete', async (req, res, next) => {
   try {
     const postBookingId = idSchema.parse(req.params.postBookingId);
     const result = await withConnection(async (db) => db.execute(
-      `UPDATE PostBookings SET CaseStatus='Completed'
+      `UPDATE postbookings SET CaseStatus='Completed'
        WHERE PostBookingId=:postBookingId AND CaseStatus='Active'`,
       { postBookingId },
     ));
     if (Number((result[0] as { affectedRows: number }).affectedRows) !== 1) {
       const current = await withConnection((db) => db.execute(
-        'SELECT PostBookingId FROM PostBookings WHERE PostBookingId=:postBookingId LIMIT 1',
+        'SELECT PostBookingId FROM postbookings WHERE PostBookingId=:postBookingId LIMIT 1',
         { postBookingId },
       ));
       if (!(current[0] as unknown[]).length) {

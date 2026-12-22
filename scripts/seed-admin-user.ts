@@ -35,7 +35,7 @@ const pool = mysql.createPool({
 try {
   const passwordHash = await argon2.hash(password);
   await pool.execute(
-    `INSERT INTO Users (FullName,Email,PasswordHash,Department,Role,IsActive)
+    `INSERT INTO users (FullName,Email,PasswordHash,Department,Role,IsActive)
      VALUES (:name,:email,:passwordHash,'Administration','admin',1)
      ON DUPLICATE KEY UPDATE
        FullName=VALUES(FullName),

@@ -54,7 +54,7 @@ authRouter.post('/login', (req, res, next) => {
   try {
     const input = loginSchema.parse(req.body);
     const result = await withConnection(async (db) => db.execute(
-      'SELECT UserId,FullName,Email,PasswordHash,`Role`,IsActive FROM Users WHERE Email=:email LIMIT 1',
+      'SELECT UserId,FullName,Email,PasswordHash,`Role`,IsActive FROM users WHERE Email=:email LIMIT 1',
       { email: input.email },
     ));
     const row = (result[0] as Array<{
@@ -77,7 +77,7 @@ authRouter.post('/login', (req, res, next) => {
       if (passwordMatches) {
         const passwordHash = await argon2.hash(input.password);
         await withConnection(async (db) => db.execute(
-          'UPDATE Users SET PasswordHash=:passwordHash WHERE UserId=:userId',
+          'UPDATE users SET PasswordHash=:passwordHash WHERE UserId=:userId',
           { userId: row.UserId, passwordHash },
         ));
       }
@@ -123,7 +123,7 @@ authRouter.post('/refresh', requireTrustedOrigin, async (req, res, next) => {
     if (userId === undefined) return sendFailure(res, 401, 'Session expired or invalid');
 
     const result = await withConnection((db) => db.execute(
-      'SELECT UserId,FullName,Email,`Role`,IsActive FROM Users WHERE UserId=:userId LIMIT 1',
+      'SELECT UserId,FullName,Email,`Role`,IsActive FROM users WHERE UserId=:userId LIMIT 1',
       { userId },
     ));
     const row = (result[0] as Array<{

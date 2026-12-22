@@ -46,12 +46,12 @@ prebookingRouter.use(requireAuth);
 prebookingRouter.get('/catalogs', async (_req, res, next) => {
   try {
     const result = await withConnection(async (db) => db.query(`
-      SELECT BreedId,PetType,BreedName FROM Breeds ORDER BY PetType,BreedName;
-      SELECT VaccineId,VaccineName FROM Vaccines ORDER BY VaccineName;
+      SELECT BreedId,PetType,BreedName FROM breeds ORDER BY PetType,BreedName;
+      SELECT VaccineId,VaccineName FROM vaccines ORDER BY VaccineName;
       SELECT b.BreedId,v.VaccineId,v.VaccineName
-      FROM BreedVaccines bv
-      JOIN Breeds b ON b.BreedId=bv.BreedId
-      JOIN Vaccines v ON v.VaccineId=bv.VaccineId
+      FROM breedvaccines bv
+      JOIN breeds b ON b.BreedId=bv.BreedId
+      JOIN vaccines v ON v.VaccineId=bv.VaccineId
       ORDER BY b.PetType,b.BreedName,v.VaccineName;
     `));
     const recordsets = result[0] as unknown as Array<Array<Record<string, unknown>>>;
@@ -79,11 +79,11 @@ prebookingRouter.get('/', async (req, res, next) => {
                fn_CaseReference(pb.PostBookingId) AS CaseRef,
                pb.CaseStatus,pb.CancellationDate,pb.CancellationReason,pb.CancelledBy,
                pb.CancelledByUserId,cancelledBy.FullName AS CancelledByName
-        FROM PreBookings p
-        JOIN Clients c ON c.ClientId=p.ClientId
-        JOIN Users u ON u.UserId=p.CreatedByUserId
-        LEFT JOIN PostBookings pb ON pb.PreBookingId=p.PreBookingId
-        LEFT JOIN Users cancelledBy ON cancelledBy.UserId=pb.CancelledByUserId
+        FROM prebookings p
+        JOIN clients c ON c.ClientId=p.ClientId
+        JOIN users u ON u.UserId=p.CreatedByUserId
+        LEFT JOIN postbookings pb ON pb.PreBookingId=p.PreBookingId
+        LEFT JOIN users cancelledBy ON cancelledBy.UserId=pb.CancelledByUserId
         WHERE (:stage='' OR CASE WHEN pb.PostBookingId IS NULL THEN 'NotHandedOver'
                                  WHEN pb.CaseStatus<>'Active' THEN pb.CaseStatus
                                  ELSE pb.WorkflowStatus END=:stage)
@@ -91,16 +91,16 @@ prebookingRouter.get('/', async (req, res, next) => {
 
         SELECT x.PetId,x.PreBookingId,x.PetName,x.PetType,b.BreedName,
                v.VaccineName,pv.Status
-        FROM Pets x
-        LEFT JOIN Breeds b ON b.BreedId=x.BreedId
-        LEFT JOIN PetVaccinations pv ON pv.PetId=x.PetId
-        LEFT JOIN Vaccines v ON v.VaccineId=pv.VaccineId
+        FROM pets x
+        LEFT JOIN breeds b ON b.BreedId=x.BreedId
+        LEFT JOIN petvaccinations pv ON pv.PetId=x.PetId
+        LEFT JOIN vaccines v ON v.VaccineId=pv.VaccineId
         ORDER BY x.PreBookingId DESC,x.PetId,v.VaccineName;
 
         SELECT checklist.PetId,p.PreBookingId,checklist.ChecklistItem,
                checklist.IsCollected,checklist.CollectedAt
-        FROM PetCollectionChecklists checklist
-        JOIN Pets p ON p.PetId=checklist.PetId
+        FROM petcollectionchecklists checklist
+        JOIN pets p ON p.PetId=checklist.PetId
         ORDER BY p.PreBookingId DESC,p.PetId,checklist.ChecklistItem;
 
         SELECT pb.PreBookingId,j.JourneyId,j.PlannedTravelMonth,j.PlannedTravelYear,
@@ -109,24 +109,24 @@ prebookingRouter.get('/', async (req, res, next) => {
                l.FlightLegId,l.LegNumber,l.CarrierName,l.FlightNumber,
                l.DepartureAirportCode,l.ArrivalAirportCode,l.ScheduledDepartureAt,l.ScheduledArrivalAt,
                l.PreviousScheduledDepartureAt,l.PreviousScheduledArrivalAt,l.DisruptionReason,
-               (SELECT e.FlightStatus FROM FlightLegStatusEvents e
+               (SELECT e.FlightStatus FROM flightlegstatusevents e
                 WHERE e.FlightLegId=l.FlightLegId
                 ORDER BY e.StatusAt DESC,e.FlightLegStatusEventId DESC LIMIT 1) AS FlightStatus,
                (SELECT tr.PickupAddress
-                FROM FlightDayCheckIns ci JOIN AirportTransfers tr ON tr.FlightDayCheckInId=ci.FlightDayCheckInId
+                FROM flightdaycheckins ci JOIN airporttransfers tr ON tr.FlightDayCheckInId=ci.FlightDayCheckInId
                 WHERE ci.JourneyId=j.JourneyId AND tr.PickupAddress IS NOT NULL
                 ORDER BY tr.AirportTransferId LIMIT 1) AS PetPickupAddress,
                (SELECT tr.DropOffAirportCode
-                FROM FlightDayCheckIns ci JOIN AirportTransfers tr ON tr.FlightDayCheckInId=ci.FlightDayCheckInId
+                FROM flightdaycheckins ci JOIN airporttransfers tr ON tr.FlightDayCheckInId=ci.FlightDayCheckInId
                 WHERE ci.JourneyId=j.JourneyId AND tr.DropOffAirportCode IS NOT NULL
                 ORDER BY tr.AirportTransferId LIMIT 1) AS DropOffAirportCode,
                (SELECT tr.DropOffTerminal
-                FROM FlightDayCheckIns ci JOIN AirportTransfers tr ON tr.FlightDayCheckInId=ci.FlightDayCheckInId
+                FROM flightdaycheckins ci JOIN airporttransfers tr ON tr.FlightDayCheckInId=ci.FlightDayCheckInId
                 WHERE ci.JourneyId=j.JourneyId AND tr.DropOffTerminal IS NOT NULL
                 ORDER BY tr.AirportTransferId LIMIT 1) AS DropOffTerminal
-        FROM ExportJourneys j
-        JOIN PostBookings pb ON pb.PostBookingId=j.PostBookingId
-        LEFT JOIN FlightLegs l ON l.JourneyId=j.JourneyId
+        FROM exportjourneys j
+        JOIN postbookings pb ON pb.PostBookingId=j.PostBookingId
+        LEFT JOIN flightlegs l ON l.JourneyId=j.JourneyId
         ORDER BY pb.PreBookingId,j.JourneyId,l.LegNumber;
       `, { stage }));
     const recordsets = result[0] as unknown as Array<Array<Record<string, unknown>>>;
@@ -147,9 +147,9 @@ prebookingRouter.patch('/:preBookingId/pets/:petId/vaccinations', async (req, re
     const petId = idSchema.parse(req.params.petId);
     const input = vaccineUpdateSchema.parse(req.body);
     const result = await withConnection(async (db) => db.query(`
-        UPDATE PetVaccinations pv
-        JOIN Pets p ON p.PetId=pv.PetId
-        JOIN Vaccines v ON v.VaccineId=pv.VaccineId
+        UPDATE petvaccinations pv
+        JOIN pets p ON p.PetId=pv.PetId
+        JOIN vaccines v ON v.VaccineId=pv.VaccineId
         SET pv.Status=:status
         WHERE p.PreBookingId=:preBookingId
           AND p.PetId=:petId
@@ -178,14 +178,14 @@ prebookingRouter.patch('/:preBookingId/pets/:petId/checklist', async (req, res, 
     const input = checklistUpdateSchema.parse(req.body);
     const rows = await withConnection(async (db) => {
       const [petRows] = await db.execute(
-        'SELECT PetId FROM Pets WHERE PreBookingId=:preBookingId AND PetId=:petId LIMIT 1',
+        'SELECT PetId FROM pets WHERE PreBookingId=:preBookingId AND PetId=:petId LIMIT 1',
         { preBookingId, petId },
       );
       if (!(petRows as unknown[]).length) {
         throw new AppError(404, 'The selected pet was not found.', 'PET_NOT_FOUND');
       }
       await db.execute(
-        `UPDATE PetCollectionChecklists
+        `UPDATE petcollectionchecklists
          SET IsCollected=:collected,
              CollectedAt=IF(:collected=1,UTC_TIMESTAMP(0),NULL),
              UpdatedByUserId=:userId,
@@ -199,7 +199,7 @@ prebookingRouter.patch('/:preBookingId/pets/:petId/checklist', async (req, res, 
         },
       );
       const [records] = await db.execute(
-        `SELECT IsCollected,CollectedAt FROM PetCollectionChecklists
+        `SELECT IsCollected,CollectedAt FROM petcollectionchecklists
          WHERE PetId=:petId AND ChecklistItem=:item`,
         { petId, item: input.item },
       );
@@ -223,7 +223,7 @@ prebookingRouter.post('/', async (req, res, next) => {
     const input = createSchema.parse(req.body);
     const result = await withTransaction(async (tx) => {
       const [clientInsert] = await tx.execute(
-        `INSERT INTO Clients (ClientName,ClientAddress,ClientPhoneNumber,ClientEmail,CreatedByUserId)
+        `INSERT INTO clients (ClientName,ClientAddress,ClientPhoneNumber,ClientEmail,CreatedByUserId)
          VALUES (:name,:address,:phone,:email,:userId)`,
         {
           name: input.client.name,
@@ -256,7 +256,7 @@ prebookingRouter.post('/', async (req, res, next) => {
       const preBookingResult = procRows[0];
       const preBookingId = preBookingResult.PreBookingId;
       const [petRows] = await tx.execute(
-        'SELECT PetId FROM Pets WHERE PreBookingId=:preBookingId ORDER BY PetId',
+        'SELECT PetId FROM pets WHERE PreBookingId=:preBookingId ORDER BY PetId',
         { preBookingId },
       );
       const pets = petRows as Array<{ PetId: number }>;
@@ -267,19 +267,19 @@ prebookingRouter.post('/', async (req, res, next) => {
           throw new Error(`The database did not create pet ${index + 1} for the pre-booking.`);
         }
         await tx.execute(
-          `INSERT IGNORE INTO PetCollectionChecklists (PetId,ChecklistItem)
+          `INSERT IGNORE INTO petcollectionchecklists (PetId,ChecklistItem)
            VALUES (:petId,'Passport'),(:petId,'VaccinationRecords')`,
           { petId: petRow.PetId },
         );
         for (const vaccine of input.pets[index].vaccines) {
           await tx.execute(
-            'INSERT IGNORE INTO Vaccines (VaccineName) VALUES (:vaccineName)',
+            'INSERT IGNORE INTO vaccines (VaccineName) VALUES (:vaccineName)',
             { vaccineName: vaccine.name },
           );
           await tx.execute(
-            `INSERT INTO PetVaccinations (PetId,VaccineId,Status)
+            `INSERT INTO petvaccinations (PetId,VaccineId,Status)
              SELECT :petId,VaccineId,:status
-             FROM Vaccines
+             FROM vaccines
              WHERE VaccineName=:vaccineName
              ON DUPLICATE KEY UPDATE Status=VALUES(Status)`,
             { petId: petRow.PetId, vaccineName: vaccine.name, status: vaccine.status },

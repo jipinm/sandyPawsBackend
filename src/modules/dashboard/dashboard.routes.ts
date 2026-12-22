@@ -17,7 +17,7 @@ dashboardRouter.get('/', async (req, res, next) => {
           asOf: asOf ? new Date(asOf) : null,
           upcomingDays: 7,
         }),
-        db.execute('SELECT PostBookingId,PreBookingId FROM PostBookings'),
+        db.execute('SELECT PostBookingId,PreBookingId FROM postbookings'),
       ]);
       const dashboardRows = (dashboardResult[0] as unknown as Array<Array<Record<string, unknown>>>);
       return {

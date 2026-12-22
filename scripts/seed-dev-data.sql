@@ -1,4 +1,4 @@
-INSERT IGNORE INTO Breeds (PetType,BreedName) VALUES
+INSERT IGNORE INTO breeds (PetType,BreedName) VALUES
   ('Dog','Labrador Retriever'),
   ('Dog','Golden Retriever'),
   ('Dog','French Bulldog'),
@@ -10,12 +10,12 @@ INSERT IGNORE INTO Breeds (PetType,BreedName) VALUES
   ('Cat','Siamese'),
   ('Cat','Domestic Shorthair');
 
-INSERT IGNORE INTO Vaccines (VaccineName) VALUES
+INSERT IGNORE INTO vaccines (VaccineName) VALUES
   ('Rabies'),('DHPP'),('FVRCP'),('Leptospirosis'),('Rabies titre test'),('Bordetella');
 
-INSERT IGNORE INTO BreedVaccines (BreedId,VaccineId)
+INSERT IGNORE INTO breedvaccines (BreedId,VaccineId)
 SELECT b.BreedId,v.VaccineId
-FROM Breeds b CROSS JOIN Vaccines v
+FROM breeds b CROSS JOIN vaccines v
 WHERE (b.BreedName='Labrador Retriever' AND v.VaccineName IN ('Rabies','DHPP'))
    OR (b.BreedName='Golden Retriever' AND v.VaccineName IN ('Rabies','DHPP'))
    OR (b.BreedName='Poodle' AND v.VaccineName IN ('Rabies','DHPP'))

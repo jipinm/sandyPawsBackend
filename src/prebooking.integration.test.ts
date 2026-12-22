@@ -88,7 +88,7 @@ mysqlSuite('MariaDB/MySQL Pre-Booking workflow', () => {
     }
 
     const [users] = await pool.execute(
-      'SELECT UserId,FullName,Email,Role FROM Users WHERE IsActive=1 ORDER BY UserId LIMIT 1',
+      'SELECT UserId,FullName,Email,Role FROM users WHERE IsActive=1 ORDER BY UserId LIMIT 1',
     );
     const user = (users as Array<{
       UserId: number;
@@ -96,7 +96,7 @@ mysqlSuite('MariaDB/MySQL Pre-Booking workflow', () => {
       Email: string;
       Role: string;
     }>)[0];
-    if (!user) throw new Error('The integration database needs one active Users row.');
+    if (!user) throw new Error('The integration database needs one active users row.');
     userId = user.UserId;
     const authUser = { userId: user.UserId, email: user.Email, role: user.Role, name: user.FullName };
     accessToken = createAccessToken(authUser);
@@ -106,22 +106,22 @@ mysqlSuite('MariaDB/MySQL Pre-Booking workflow', () => {
     const defaultVaccine = `Default vaccine ${fixtureSuffix}`;
     const explicitVaccine = `Explicit vaccine ${fixtureSuffix}`;
     const [breedInsert] = await pool.execute(
-      'INSERT INTO Breeds (PetType,BreedName) VALUES (:petType,:breedName)',
+      'INSERT INTO breeds (PetType,BreedName) VALUES (:petType,:breedName)',
       { petType: 'Dog', breedName: `Integration breed ${fixtureSuffix}` },
     );
     breedId = (breedInsert as { insertId: number }).insertId;
     const [defaultInsert] = await pool.execute(
-      'INSERT INTO Vaccines (VaccineName) VALUES (:vaccineName)',
+      'INSERT INTO vaccines (VaccineName) VALUES (:vaccineName)',
       { vaccineName: defaultVaccine },
     );
     defaultVaccineId = (defaultInsert as { insertId: number }).insertId;
     const [explicitInsert] = await pool.execute(
-      'INSERT INTO Vaccines (VaccineName) VALUES (:vaccineName)',
+      'INSERT INTO vaccines (VaccineName) VALUES (:vaccineName)',
       { vaccineName: explicitVaccine },
     );
     explicitVaccineId = (explicitInsert as { insertId: number }).insertId;
     await pool.execute(
-      'INSERT INTO BreedVaccines (BreedId,VaccineId) VALUES (:breedId,:vaccineId)',
+      'INSERT INTO breedvaccines (BreedId,VaccineId) VALUES (:breedId,:vaccineId)',
       { breedId, vaccineId: defaultVaccineId },
     );
 
@@ -140,45 +140,45 @@ mysqlSuite('MariaDB/MySQL Pre-Booking workflow', () => {
 
     for (const email of clientEmails) {
       const [clientRows] = await pool.execute(
-        'SELECT ClientId FROM Clients WHERE ClientEmail=:email',
+        'SELECT ClientId FROM clients WHERE ClientEmail=:email',
         { email },
       );
       const clientId = (clientRows as Array<{ ClientId: number }>)[0]?.ClientId;
       if (!clientId) continue;
 
       await pool.execute(
-        `DELETE t FROM PostBookingTasks t
-         JOIN PostBookings pb ON pb.PostBookingId=t.PostBookingId
-         JOIN PreBookings p ON p.PreBookingId=pb.PreBookingId
+        `DELETE t FROM postbookingtasks t
+         JOIN postbookings pb ON pb.PostBookingId=t.PostBookingId
+         JOIN prebookings p ON p.PreBookingId=pb.PreBookingId
          WHERE p.ClientId=:clientId`,
         { clientId },
       );
       await pool.execute(
-        'DELETE FROM PostBookings WHERE PreBookingId IN (SELECT PreBookingId FROM PreBookings WHERE ClientId=:clientId)',
+        'DELETE FROM postbookings WHERE PreBookingId IN (SELECT PreBookingId FROM prebookings WHERE ClientId=:clientId)',
         { clientId },
       );
       await pool.execute(
-        `DELETE pv FROM PetVaccinations pv JOIN Pets x ON x.PetId=pv.PetId
-         JOIN PreBookings p ON p.PreBookingId=x.PreBookingId WHERE p.ClientId=:clientId`,
+        `DELETE pv FROM petvaccinations pv JOIN pets x ON x.PetId=pv.PetId
+         JOIN prebookings p ON p.PreBookingId=x.PreBookingId WHERE p.ClientId=:clientId`,
         { clientId },
       );
       await pool.execute(
-        'DELETE x FROM Pets x JOIN PreBookings p ON p.PreBookingId=x.PreBookingId WHERE p.ClientId=:clientId',
+        'DELETE x FROM pets x JOIN prebookings p ON p.PreBookingId=x.PreBookingId WHERE p.ClientId=:clientId',
         { clientId },
       );
-      await pool.execute('DELETE FROM PreBookings WHERE ClientId=:clientId', { clientId });
-      await pool.execute('DELETE FROM Clients WHERE ClientId=:clientId', { clientId });
+      await pool.execute('DELETE FROM prebookings WHERE ClientId=:clientId', { clientId });
+      await pool.execute('DELETE FROM clients WHERE ClientId=:clientId', { clientId });
     }
 
     if (breedId) {
-      await pool.execute('DELETE FROM BreedVaccines WHERE BreedId=:breedId', { breedId });
-      await pool.execute('DELETE FROM Breeds WHERE BreedId=:breedId', { breedId });
+      await pool.execute('DELETE FROM breedvaccines WHERE BreedId=:breedId', { breedId });
+      await pool.execute('DELETE FROM breeds WHERE BreedId=:breedId', { breedId });
     }
     if (defaultVaccineId) {
-      await pool.execute('DELETE FROM Vaccines WHERE VaccineId=:vaccineId', { vaccineId: defaultVaccineId });
+      await pool.execute('DELETE FROM vaccines WHERE VaccineId=:vaccineId', { vaccineId: defaultVaccineId });
     }
     if (explicitVaccineId) {
-      await pool.execute('DELETE FROM Vaccines WHERE VaccineId=:vaccineId', { vaccineId: explicitVaccineId });
+      await pool.execute('DELETE FROM vaccines WHERE VaccineId=:vaccineId', { vaccineId: explicitVaccineId });
     }
     await pool.end();
   }, 30_000);
@@ -204,12 +204,12 @@ mysqlSuite('MariaDB/MySQL Pre-Booking workflow', () => {
       `SELECT c.ClientEmail,p.PreBookingId,p.MovementDirection,p.NumberOfPets,
               x.PetId,x.PetName,x.PetType,x.BreedId,v.VaccineName,pv.Status,
               pb.PostBookingId,pb.WorkflowStatus,t.TaskType,t.TaskStatus
-       FROM Clients c JOIN PreBookings p ON p.ClientId=c.ClientId
-       JOIN Pets x ON x.PreBookingId=p.PreBookingId
-       LEFT JOIN PetVaccinations pv ON pv.PetId=x.PetId
-       LEFT JOIN Vaccines v ON v.VaccineId=pv.VaccineId
-       LEFT JOIN PostBookings pb ON pb.PreBookingId=p.PreBookingId
-       LEFT JOIN PostBookingTasks t ON t.PostBookingId=pb.PostBookingId
+       FROM clients c JOIN prebookings p ON p.ClientId=c.ClientId
+       JOIN pets x ON x.PreBookingId=p.PreBookingId
+       LEFT JOIN petvaccinations pv ON pv.PetId=x.PetId
+       LEFT JOIN vaccines v ON v.VaccineId=pv.VaccineId
+       LEFT JOIN postbookings pb ON pb.PreBookingId=p.PreBookingId
+       LEFT JOIN postbookingtasks t ON t.PostBookingId=pb.PostBookingId
        WHERE c.ClientEmail IN (:importEmail,:exportEmail)
        ORDER BY c.ClientEmail,x.PetId,v.VaccineName`,
       { importEmail, exportEmail },
@@ -307,7 +307,7 @@ mysqlSuite('MariaDB/MySQL Pre-Booking workflow', () => {
     expect(body.status).toBe('failed');
 
     const [rows] = await pool.execute(
-      'SELECT ClientId FROM Clients WHERE ClientEmail=:email',
+      'SELECT ClientId FROM clients WHERE ClientEmail=:email',
       { email },
     );
     expect(rows).toHaveLength(0);
