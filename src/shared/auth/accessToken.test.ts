@@ -21,6 +21,8 @@ describe('access JWT', () => {
     expect(payload.sub).toBe(String(user.userId));
     expect(payload.iss).toBe(env.jwtIssuer);
     expect(payload.aud).toBe(env.jwtAudience);
+    expect(Number.isInteger(payload.iat)).toBe(true);
+    expect(Number.isInteger(payload.exp)).toBe(true);
     expect(payload.exp! - payload.iat!).toBe(900);
     expect(verifyAccessToken(token)).toEqual(user);
   });

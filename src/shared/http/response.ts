@@ -28,9 +28,10 @@ export const sendFailure = (
   res: Response,
   statusCode: number,
   responseMessage: string,
+  responseCode = responseCodes[statusCode] ?? '199',
 ) => res.status(statusCode).json({
   status: 'failed',
-  responseCode: responseCodes[statusCode] ?? '199',
+  responseCode,
   responseMessage,
   responseData: '',
 });

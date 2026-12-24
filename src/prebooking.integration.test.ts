@@ -21,6 +21,7 @@ mysqlSuite('MariaDB/MySQL Pre-Booking workflow', () => {
   let server: Server;
   let baseUrl = '';
   let accessToken = '';
+  let accountsAccessToken = '';
   let userId = 0;
   let breedId = 0;
   let defaultVaccineId = 0;
@@ -28,11 +29,11 @@ mysqlSuite('MariaDB/MySQL Pre-Booking workflow', () => {
   let fixtureSuffix = '';
   const clientEmails: string[] = [];
 
-  const api = async (path: string, init: RequestInit = {}) => {
+  const apiAs = async (token: string, path: string, init: RequestInit = {}) => {
     const response = await fetch(`${baseUrl}${path}`, {
       ...init,
       headers: {
-        Authorization: `Bearer ${accessToken}`,
+        Authorization: `Bearer ${token}`,
         'Content-Type': 'application/json',
         'X-Forwarded-Proto': 'https',
         ...(init.headers ?? {}),
@@ -45,6 +46,7 @@ mysqlSuite('MariaDB/MySQL Pre-Booking workflow', () => {
     };
     return { response, body };
   };
+  const api = (path: string, init: RequestInit = {}) => apiAs(accessToken, path, init);
 
   const payload = (email: string, phone: string, direction: 'Import' | 'Export', breed: number) => ({
     client: {
@@ -101,6 +103,31 @@ mysqlSuite('MariaDB/MySQL Pre-Booking workflow', () => {
     const authUser = { userId: user.UserId, email: user.Email, role: user.Role, name: user.FullName };
     accessToken = createAccessToken(authUser);
     registerLatestTokenSession(authUser, accessToken);
+
+    const [accountsRows] = await pool.execute(
+      `SELECT UserId,FullName,Email,Role FROM users
+       WHERE IsActive=1 AND Role IN ('Accounts','Admin')
+       ORDER BY CASE WHEN Role='Accounts' THEN 0 ELSE 1 END,UserId LIMIT 1`,
+    );
+    const accountsUser = (accountsRows as Array<{
+      UserId: number;
+      FullName: string;
+      Email: string;
+      Role: string;
+    }>)[0];
+    if (!accountsUser) throw new Error('The integration database needs an active Accounts or Admin user.');
+    if (accountsUser.UserId === user.UserId) {
+      accountsAccessToken = accessToken;
+    } else {
+      const accountsAuthUser = {
+        userId: accountsUser.UserId,
+        email: accountsUser.Email,
+        role: accountsUser.Role,
+        name: accountsUser.FullName,
+      };
+      accountsAccessToken = createAccessToken(accountsAuthUser);
+      registerLatestTokenSession(accountsAuthUser, accountsAccessToken);
+    }
 
     fixtureSuffix = `int-${randomUUID()}`;
     const defaultVaccine = `Default vaccine ${fixtureSuffix}`;
@@ -311,5 +338,119 @@ mysqlSuite('MariaDB/MySQL Pre-Booking workflow', () => {
       { email },
     );
     expect(rows).toHaveLength(0);
+  }, 30_000);
+
+  it('routes intake cancellation and Accounts payment requests through the required gates', async () => {
+    const approved = await createBooking(`approved-${fixtureSuffix}@example.test`, '+971501234570', 'Export');
+    const cancelled = await createBooking(`cancelled-${fixtureSuffix}@example.test`, '+971501234571', 'Export');
+
+    const [promotionRows] = await pool.execute(
+      `SELECT pb.PreBookingId,pb.WorkflowStatus,t.TaskType,t.AssignedTeam,t.TaskStatus
+       FROM postbookings pb JOIN postbookingtasks t ON t.PostBookingId=pb.PostBookingId
+       WHERE pb.PostBookingId=:postBookingId`,
+      { postBookingId: approved.postBookingId },
+    );
+    expect(promotionRows).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        PreBookingId: approved.preBookingId,
+        WorkflowStatus: 'PendingReview',
+        TaskType: 'Intake review',
+        AssignedTeam: 'PostBooking',
+        TaskStatus: 'Queued',
+      }),
+    ]));
+
+    const missingReason = await api(`/api/v1/postbookings/${cancelled.postBookingId}/cancel-intake`, {
+      method: 'POST',
+      body: JSON.stringify({ reason: '   ' }),
+    });
+    expect(missingReason.response.status).toBe(422);
+    const [cancelledBeforeReason] = await pool.execute(
+      `SELECT WorkflowStatus,CaseStatus FROM postbookings WHERE PostBookingId=:postBookingId`,
+      { postBookingId: cancelled.postBookingId },
+    );
+    expect(cancelledBeforeReason).toEqual([{ WorkflowStatus: 'PendingReview', CaseStatus: 'Active' }]);
+
+    const feedback = 'The export itinerary requires clarification before intake.';
+    const cancelResult = await api(`/api/v1/postbookings/${cancelled.postBookingId}/cancel-intake`, {
+      method: 'POST',
+      body: JSON.stringify({ reason: feedback }),
+    });
+    expect(cancelResult.response.status).toBe(200);
+    const returnedPreBooking = await api('/api/v1/prebookings?stage=Cancelled');
+    const returnedItems = (returnedPreBooking.body.responseData as {
+      items: Array<Record<string, unknown>>;
+    }).items;
+    expect(returnedItems).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        PreBookingId: cancelled.preBookingId,
+        PipelineStage: 'Cancelled',
+        CancellationReason: feedback,
+        CancelledBy: 'cancelled_by_operations',
+      }),
+    ]));
+    const [cancelledTaskRows] = await pool.execute(
+      `SELECT TaskStatus FROM postbookingtasks
+       WHERE PostBookingId=:postBookingId AND TaskType='Intake review'`,
+      { postBookingId: cancelled.postBookingId },
+    );
+    expect(cancelledTaskRows).toEqual([{ TaskStatus: 'Completed' }]);
+
+    const approval = await api(`/api/v1/postbookings/${approved.postBookingId}/approve`, { method: 'POST' });
+    expect(approval.response.status).toBe(200);
+    const [pendingRequestRows] = await pool.execute(
+      `SELECT pb.WorkflowStatus,t.TaskType,t.AssignedTeam,t.TaskStatus
+       FROM postbookings pb JOIN postbookingtasks t ON t.PostBookingId=pb.PostBookingId
+       WHERE pb.PostBookingId=:postBookingId ORDER BY t.TaskId`,
+      { postBookingId: approved.postBookingId },
+    );
+    expect(pendingRequestRows).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        WorkflowStatus: 'AwaitingDownPayment',
+        TaskType: 'Payment request',
+        AssignedTeam: 'Accounts',
+        TaskStatus: 'Queued',
+      }),
+    ]));
+
+    const earlyConfirmation = await apiAs(
+      accountsAccessToken,
+      `/api/v1/postbookings/${approved.postBookingId}/confirm-down-payment`,
+      { method: 'POST' },
+    );
+    expect(earlyConfirmation.response.status).toBe(409);
+
+    const requestResult = await apiAs(
+      accountsAccessToken,
+      `/api/v1/postbookings/${approved.postBookingId}/record-payment-request`,
+      { method: 'POST' },
+    );
+    expect(requestResult.response.status).toBe(200);
+    const [requestTasks] = await pool.execute(
+      `SELECT TaskType,TaskStatus FROM postbookingtasks
+       WHERE PostBookingId=:postBookingId ORDER BY TaskId`,
+      { postBookingId: approved.postBookingId },
+    );
+    expect(requestTasks).toEqual([
+      { TaskType: 'Intake review', TaskStatus: 'Completed' },
+      { TaskType: 'Payment request', TaskStatus: 'Completed' },
+      { TaskType: 'Payment confirmation', TaskStatus: 'Queued' },
+    ]);
+
+    const confirmation = await apiAs(
+      accountsAccessToken,
+      `/api/v1/postbookings/${approved.postBookingId}/confirm-down-payment`,
+      { method: 'POST' },
+    );
+    expect(confirmation.response.status).toBe(200);
+    const [activeCaseRows] = await pool.execute(
+      `SELECT WorkflowStatus,DownPaymentConfirmedByUserId
+       FROM postbookings WHERE PostBookingId=:postBookingId`,
+      { postBookingId: approved.postBookingId },
+    );
+    expect(activeCaseRows).toEqual([{
+      WorkflowStatus: 'OperationsActive',
+      DownPaymentConfirmedByUserId: expect.any(Number),
+    }]);
   }, 30_000);
 });

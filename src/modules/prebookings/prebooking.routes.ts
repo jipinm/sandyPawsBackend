@@ -72,6 +72,7 @@ prebookingRouter.get('/', async (req, res, next) => {
         SELECT p.PreBookingId,p.ClientId,c.ClientName,c.ClientPhoneNumber,c.ClientEmail,c.ClientAddress,
                u.FullName AS CreatedBy,
                p.MovementDirection,p.TravelMode,p.TravelPreferences,p.NumberOfPets,p.CreatedAt,
+               pb.WorkflowStatus,
                CASE WHEN pb.PostBookingId IS NULL THEN 'NotHandedOver'
                     WHEN pb.CaseStatus<>'Active' THEN pb.CaseStatus
                     ELSE pb.WorkflowStatus END AS PipelineStage,

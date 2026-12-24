@@ -42,10 +42,6 @@ vi.mock('./shared/db/pool.js', () => {
       }
       return [row ? [row] : [], []];
     }
-    if (sql.includes('UPDATE users SET PasswordHash=:passwordHash')) {
-      const row = mockUsers.get(Number(params.userId));
-      if (row) row.PasswordHash = String(params.passwordHash);
-    }
     return [[], []];
   };
 
@@ -239,6 +235,7 @@ describe('API authentication and response envelope', () => {
       });
       expect(allowed.headers.get('access-control-allow-origin')).toBe('https://frontend.example.test');
       expect(allowed.headers.get('access-control-allow-credentials')).toBe('true');
+      expect(allowed.headers.get('access-control-expose-headers')).toContain('Date');
 
       const denied = await fetch(`${baseUrl}/api/health`, {
         headers: { Origin: 'https://unlisted.example.test' },
@@ -426,6 +423,44 @@ describe('API authentication and response envelope', () => {
     });
   });
 
+  it('rejects invalid payment and document payloads before database access', async () => {
+    const accessToken = registerTestAccessToken({
+      userId: 7,
+      email: 'accounts-test@sandypaws.example',
+      role: 'Accounts',
+      name: 'Accounts API test',
+    });
+    const headers = {
+      Authorization: `Bearer ${accessToken}`,
+      'Content-Type': 'application/json',
+    };
+    const paymentRequest = await fetch(`${baseUrl}/api/v1/postbookings/1/record-payment-request`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        plan: 'unknown',
+        totalAmountMinor: 100000,
+        depositAmountMinor: 0,
+        requestChannel: 'Email',
+      }),
+    });
+    const documentRequest = await fetch(`${baseUrl}/api/v1/postbookings/1/documents`, {
+      method: 'PUT',
+      headers,
+      body: JSON.stringify({
+        documents: {
+          requestChannel: 'Email',
+          passport: 'Fax',
+          pets: [],
+        },
+      }),
+    });
+
+    expect(paymentRequest.status).toBe(422);
+    expect(documentRequest.status).toBe(422);
+    expect(mockSqlStatements.every((statement) => !/postbookings|postbookingtasks/i.test(statement))).toBe(true);
+  });
+
   it('returns a standardized 400 for malformed JSON instead of an internal error', async () => {
     const response = await fetch(`${baseUrl}/api/v1/auth/login`, {
       method: 'POST',
@@ -481,9 +516,45 @@ describe('API authentication and response envelope', () => {
     });
   });
 
+  it('rejects an intake cancellation without a non-empty reason before Post-Booking SQL', async () => {
+    const accessToken = registerTestAccessToken({
+      userId: 7,
+      email: 'operations@sandypaws.example',
+      role: 'Operations',
+      name: 'Operations Tester',
+    });
+    const response = await fetch(`${baseUrl}/api/v1/postbookings/1/cancel-intake`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ reason: '   ' }),
+    });
+
+    expect(response.status).toBe(422);
+    expect(mockSqlStatements.every((statement) => !/postbookings|postbookingtasks/i.test(statement))).toBe(true);
+  });
+
+  it('allows only Accounts or Admin to record a payment request before Post-Booking SQL', async () => {
+    const accessToken = registerTestAccessToken({
+      userId: 7,
+      email: 'operations@sandypaws.example',
+      role: 'Operations',
+      name: 'Operations Tester',
+    });
+    const response = await fetch(`${baseUrl}/api/v1/postbookings/1/record-payment-request`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${accessToken}` },
+    });
+    const body = await response.json();
+
+    expect(response.status).toBe(403);
+    expect(body.responseCode).toBe('103');
+    expect(mockSqlStatements.every((statement) => !/postbookings|postbookingtasks/i.test(statement))).toBe(true);
+  });
+
   it('keeps email/password login and rotates tokens without SQL token-table access', async () => {
     const login = await createTestLogin();
     expect(login.response.status).toBe(200);
+    expect(login.response.headers.get('Cache-Control')).toContain('no-store');
     expect(mockSqlStatements.some((sql) => sql.includes('FROM users WHERE Email=:email'))).toBe(true);
     expect(login.body.responseData).toMatchObject({
       token_type: 'Bearer',
@@ -546,6 +617,95 @@ describe('API authentication and response envelope', () => {
     });
     expect(afterLogout.status).toBe(401);
     expect(mockSqlStatements.every((sql) => !/RefreshSessions|refresh_sessions/i.test(sql))).toBe(true);
+  });
+
+  it('sets strict secure refresh-cookie attributes and clears the cookie on logout', async () => {
+    const originalCookieSecure = env.cookieSecure;
+    env.cookieSecure = true;
+    try {
+      const login = await createTestLogin();
+      const cookie = login.response.headers.get('set-cookie') ?? '';
+      expect(cookie).toContain('HttpOnly');
+      expect(cookie).toContain('Secure');
+      expect(cookie).toContain('SameSite=Strict');
+      expect(cookie).toContain('Path=/api/v1/auth');
+
+      const accessToken = login.body.responseData.access_token as string;
+      const logout = await fetch(`${baseUrl}/api/v1/auth/logout`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          Cookie: login.cookie!,
+        },
+      });
+      expect(logout.status).toBe(200);
+      const clearedCookie = logout.headers.get('set-cookie') ?? '';
+      expect(clearedCookie).toContain('refresh_token=;');
+      expect(clearedCookie).toContain('Secure');
+      expect(clearedCookie).toContain('HttpOnly');
+      expect(clearedCookie).toContain('SameSite=Strict');
+      expect(clearedCookie).toContain('Path=/api/v1/auth');
+    } finally {
+      env.cookieSecure = originalCookieSecure;
+    }
+  });
+
+  it('uses the same 401/code 101 failure for unknown, disabled, wrong-password, and non-Argon2 hashes', async () => {
+    const password = 'TestPassword12';
+    const argonHash = await argon2.hash(password);
+    mockUsers.set(42, {
+      UserId: 42,
+      FullName: 'Accounts Tester',
+      Email: 'accounts@example.test',
+      PasswordHash: argonHash,
+      Role: 'Accounts',
+      IsActive: 1,
+    });
+    mockUsers.set(43, {
+      UserId: 43,
+      FullName: 'Disabled Tester',
+      Email: 'disabled@example.test',
+      PasswordHash: argonHash,
+      Role: 'Accounts',
+      IsActive: 0,
+    });
+    mockUsers.set(44, {
+      UserId: 44,
+      FullName: 'Legacy Tester',
+      Email: 'legacy@example.test',
+      PasswordHash: 'not-an-argon2-hash',
+      Role: 'Accounts',
+      IsActive: 1,
+    });
+
+    const attempts = [
+      { email: 'unknown@example.test', password },
+      { email: 'disabled@example.test', password },
+      { email: 'accounts@example.test', password: 'incorrect-password' },
+      { email: 'legacy@example.test', password },
+    ];
+    const results = [];
+    for (const credentials of attempts) {
+      const response = await fetch(`${baseUrl}/api/v1/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(credentials),
+      });
+      results.push({ response, body: await response.json() });
+    }
+
+    for (const { response, body } of results) {
+      expect(response.status).toBe(401);
+      expect(response.headers.get('Cache-Control')).toContain('no-store');
+      expect(response.headers.get('set-cookie')).toBeNull();
+      expect(body).toMatchObject({
+        status: 'failed',
+        responseCode: '101',
+        responseMessage: 'Invalid email or password',
+        responseData: '',
+      });
+    }
+    expect(mockSqlStatements.some((sql) => /UPDATE users SET PasswordHash/i.test(sql))).toBe(false);
   });
 
   it('invalidates the latest token when an account is deactivated', async () => {

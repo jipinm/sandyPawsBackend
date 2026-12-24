@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import z from 'zod';
-import { sql, withConnection, type DbPool } from '../../shared/db/pool.js';
+import { sql, withConnection, withTransaction, type DbConnection, type DbPool } from '../../shared/db/pool.js';
 import { AppError } from '../../shared/errors/AppError.js';
 import { requireAuth, requireRole } from '../../shared/middleware/auth.js';
 import { sendSuccess } from '../../shared/http/response.js';
@@ -148,6 +148,48 @@ const cancellationSchema = z.object({
     'cancelled_by_other',
   ]),
 });
+const intakeCancellationSchema = z.object({
+  reason: z.string().trim().min(1).max(500),
+});
+const receiptChannelSchema = z.enum(['', 'Email', 'WhatsApp', 'By hand']);
+const paymentRequestSchema = z.object({
+  plan: z.enum(['full', 'deposit']),
+  totalAmountMinor: z.number().int().positive().max(999_999_999_999),
+  depositAmountMinor: z.number().int().nonnegative().max(999_999_999_999),
+  requestChannel: z.enum(['Email', 'WhatsApp', 'Call', 'Message']),
+}).superRefine((request, context) => {
+  if (request.plan === 'deposit'
+    && (request.depositAmountMinor < 1 || request.depositAmountMinor >= request.totalAmountMinor)) {
+    context.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['depositAmountMinor'],
+      message: 'Enter a deposit greater than zero and less than the total amount.',
+    });
+  }
+});
+const paymentReceiptSchema = z.object({
+  receiptType: z.enum(['full', 'deposit']),
+});
+const balanceRequestSchema = z.object({
+  amountMinor: z.number().int().positive().max(999_999_999_999),
+  requestChannel: z.enum(['Email', 'WhatsApp', 'Call', 'Message']),
+});
+const documentPetSchema = z.object({
+  petId: idSchema,
+  vaccination: receiptChannelSchema,
+  microchip: receiptChannelSchema,
+  rabiesReport: receiptChannelSchema,
+  rabies: z.array(z.object({
+    countryCode: z.string().regex(/^[A-Z]{2}$/),
+    requirement: z.enum(['', 'required', 'not-required']),
+  })),
+});
+const documentsSchema = z.object({
+  requestChannel: z.enum(['', 'Email', 'SMS', 'WhatsApp', 'Call']),
+  passport: receiptChannelSchema,
+  pets: z.array(documentPetSchema),
+});
+const documentsBodySchema = z.object({ documents: documentsSchema });
 
 const TEAM_CODES: Record<string, string> = {
   'Post-Booking': 'PostBooking',
@@ -800,18 +842,190 @@ async function saveTasks(tx: MariaDbTransaction, postBookingId: number, caseItem
   }
 }
 
+async function saveDocuments(
+  connection: DbConnection,
+  postBookingId: number,
+  userId: number,
+  documents: z.infer<typeof documentsSchema>,
+) {
+  const [petRows] = await connection.query(
+    `SELECT pet.PetId FROM pets pet
+     JOIN prebookings pre ON pre.PreBookingId=pet.PreBookingId
+     JOIN postbookings pb ON pb.PreBookingId=pre.PreBookingId
+     WHERE pb.PostBookingId=:postBookingId`,
+    { postBookingId },
+  );
+  const casePetIds = new Set((petRows as Array<{ PetId: number }>).map((pet) => Number(pet.PetId)));
+  const suppliedPetIds = documents.pets.map((pet) => pet.petId);
+  if (new Set(suppliedPetIds).size !== suppliedPetIds.length
+    || casePetIds.size !== suppliedPetIds.length
+    || suppliedPetIds.some((petId) => !casePetIds.has(petId))) {
+    throw new AppError(422, 'The document checklist must include each pet in this case exactly once.', 'INVALID_DOCUMENT_PETS');
+  }
+
+  const [destinationRows] = await connection.query(
+    `SELECT journeyPet.PetId,journey.DestinationCountryCode
+     FROM journeypets journeyPet
+     JOIN exportjourneys journey ON journey.JourneyId=journeyPet.JourneyId
+     WHERE journey.PostBookingId=:postBookingId AND journey.DestinationCountryCode IS NOT NULL`,
+    { postBookingId },
+  );
+  const destinationsByPet = new Map<number, Set<string>>();
+  for (const row of destinationRows as Array<{ PetId: number; DestinationCountryCode: string }>) {
+    const destinations = destinationsByPet.get(Number(row.PetId)) ?? new Set<string>();
+    destinations.add(row.DestinationCountryCode.toUpperCase());
+    destinationsByPet.set(Number(row.PetId), destinations);
+  }
+  for (const pet of documents.pets) {
+    const destinations = destinationsByPet.get(pet.petId) ?? new Set<string>();
+    const countries = pet.rabies.map(({ countryCode }) => countryCode);
+    if (new Set(countries).size !== countries.length || countries.some((country) => !destinations.has(country))) {
+      throw new AppError(422, 'Rabies requirements must match the selected pet’s journey destinations.', 'INVALID_RABIES_DESTINATION');
+    }
+  }
+
+  await connection.query(
+    `INSERT INTO postbookingdocumentcollections
+       (PostBookingId,RequestChannel,RequestedByUserId,RequestedAt,
+        PassportReceiptChannel,PassportReceivedByUserId,PassportReceivedAt)
+     VALUES
+       (:postBookingId,NULLIF(:requestChannel,''),IF(:requestChannel='',NULL,:userId),
+        IF(:requestChannel='',NULL,UTC_TIMESTAMP(0)),NULLIF(:passport,''),IF(:passport='',NULL,:userId),
+        IF(:passport='',NULL,UTC_TIMESTAMP(0)))
+     ON DUPLICATE KEY UPDATE
+       RequestedAt=IF(RequestChannel <=> NULLIF(VALUES(RequestChannel),''),RequestedAt,
+         IF(VALUES(RequestChannel) IS NULL,NULL,UTC_TIMESTAMP(0))),
+       RequestedByUserId=IF(RequestChannel <=> NULLIF(VALUES(RequestChannel),''),RequestedByUserId,
+         IF(VALUES(RequestChannel) IS NULL,NULL,VALUES(RequestedByUserId))),
+       PassportReceivedAt=IF(PassportReceiptChannel <=> NULLIF(VALUES(PassportReceiptChannel),''),PassportReceivedAt,
+         IF(VALUES(PassportReceiptChannel) IS NULL,NULL,UTC_TIMESTAMP(0))),
+       PassportReceivedByUserId=IF(PassportReceiptChannel <=> NULLIF(VALUES(PassportReceiptChannel),''),PassportReceivedByUserId,
+         IF(VALUES(PassportReceiptChannel) IS NULL,NULL,VALUES(PassportReceivedByUserId))),
+       RequestChannel=NULLIF(VALUES(RequestChannel),''),
+       PassportReceiptChannel=NULLIF(VALUES(PassportReceiptChannel),''),
+       UpdatedAt=UTC_TIMESTAMP(3)`,
+    { postBookingId, requestChannel: documents.requestChannel, passport: documents.passport, userId },
+  );
+
+  for (const pet of documents.pets) {
+    await connection.query(
+      `INSERT INTO postbookingpetdocuments
+         (PostBookingId,PetId,VaccinationReceiptChannel,VaccinationReceivedByUserId,VaccinationReceivedAt,
+          MicrochipReceiptChannel,MicrochipReceivedByUserId,MicrochipReceivedAt,
+          RabiesReportReceiptChannel,RabiesReportReceivedByUserId,RabiesReportReceivedAt)
+       VALUES
+         (:postBookingId,:petId,NULLIF(:vaccination,''),IF(:vaccination='',NULL,:userId),
+          IF(:vaccination='',NULL,UTC_TIMESTAMP(0)),NULLIF(:microchip,''),IF(:microchip='',NULL,:userId),
+          IF(:microchip='',NULL,UTC_TIMESTAMP(0)),NULLIF(:rabiesReport,''),IF(:rabiesReport='',NULL,:userId),
+          IF(:rabiesReport='',NULL,UTC_TIMESTAMP(0)))
+       ON DUPLICATE KEY UPDATE
+         VaccinationReceivedAt=IF(VaccinationReceiptChannel <=> NULLIF(VALUES(VaccinationReceiptChannel),''),VaccinationReceivedAt,
+           IF(VALUES(VaccinationReceiptChannel) IS NULL,NULL,UTC_TIMESTAMP(0))),
+         VaccinationReceivedByUserId=IF(VaccinationReceiptChannel <=> NULLIF(VALUES(VaccinationReceiptChannel),''),VaccinationReceivedByUserId,
+           IF(VALUES(VaccinationReceivedByUserId) IS NULL,NULL,VALUES(VaccinationReceivedByUserId))),
+         MicrochipReceivedAt=IF(MicrochipReceiptChannel <=> NULLIF(VALUES(MicrochipReceiptChannel),''),MicrochipReceivedAt,
+           IF(VALUES(MicrochipReceiptChannel) IS NULL,NULL,UTC_TIMESTAMP(0))),
+         MicrochipReceivedByUserId=IF(MicrochipReceiptChannel <=> NULLIF(VALUES(MicrochipReceiptChannel),''),MicrochipReceivedByUserId,
+           IF(VALUES(MicrochipReceivedByUserId) IS NULL,NULL,VALUES(MicrochipReceivedByUserId))),
+         RabiesReportReceivedAt=IF(RabiesReportReceiptChannel <=> NULLIF(VALUES(RabiesReportReceiptChannel),''),RabiesReportReceivedAt,
+           IF(VALUES(RabiesReportReceiptChannel) IS NULL,NULL,UTC_TIMESTAMP(0))),
+         RabiesReportReceivedByUserId=IF(RabiesReportReceiptChannel <=> NULLIF(VALUES(RabiesReportReceiptChannel),''),RabiesReportReceivedByUserId,
+           IF(VALUES(RabiesReportReceivedByUserId) IS NULL,NULL,VALUES(RabiesReportReceivedByUserId))),
+         VaccinationReceiptChannel=NULLIF(VALUES(VaccinationReceiptChannel),''),
+         MicrochipReceiptChannel=NULLIF(VALUES(MicrochipReceiptChannel),''),
+         RabiesReportReceiptChannel=NULLIF(VALUES(RabiesReportReceiptChannel),''),
+         UpdatedAt=UTC_TIMESTAMP(3)`,
+      {
+        postBookingId,
+        petId: pet.petId,
+        vaccination: pet.vaccination,
+        microchip: pet.microchip,
+        rabiesReport: pet.rabiesReport,
+        userId,
+      },
+    );
+
+    for (const requirement of pet.rabies) {
+      await connection.query(
+        `INSERT INTO postbookingrabiesrequirements
+           (PostBookingId,PetId,CountryCode,RequirementStatus,UpdatedByUserId)
+         VALUES (:postBookingId,:petId,:countryCode,NULLIF(:requirement,''),:userId)
+         ON DUPLICATE KEY UPDATE
+           RequirementStatus=NULLIF(VALUES(RequirementStatus),''),
+           UpdatedByUserId=VALUES(UpdatedByUserId),
+           UpdatedAt=UTC_TIMESTAMP(3)`,
+        {
+          postBookingId,
+          petId: pet.petId,
+          countryCode: requirement.countryCode,
+          requirement: requirement.requirement,
+          userId,
+        },
+      );
+    }
+  }
+}
+
 export const postbookingRouter = Router();
 postbookingRouter.use(requireAuth);
 
-async function ensureCaseIsActive(db: DbPool, postBookingId: number) {
-  const result = await db.execute(
-    'SELECT CaseStatus FROM postbookings WHERE PostBookingId=:postBookingId LIMIT 1',
+async function getCaseForUpdate(connection: DbConnection, postBookingId: number) {
+  const [rows] = await connection.query(
+    'SELECT WorkflowStatus,CaseStatus FROM postbookings WHERE PostBookingId=:postBookingId FOR UPDATE',
     { postBookingId },
   );
-  const row = (result[0] as Array<{ CaseStatus: string }>)[0];
+  const row = (rows as Array<{ WorkflowStatus: string; CaseStatus: string }>)[0];
   if (!row) throw new AppError(404, 'Post-Booking case not found.', 'POSTBOOKING_NOT_FOUND');
   if (row.CaseStatus !== 'Active') {
     throw new AppError(409, 'Completed or cancelled cases cannot be changed.', 'CASE_TERMINAL');
+  }
+  return row;
+}
+
+function affectedRows(result: unknown) {
+  return Number((result as { affectedRows: number }).affectedRows);
+}
+
+async function completeIntakeReview(
+  connection: DbConnection,
+  postBookingId: number,
+  userId: number,
+) {
+  const [result] = await connection.query(
+    `UPDATE postbookingtasks
+     SET TaskStatus='Completed',
+         AssignedToUserId=COALESCE(AssignedToUserId,:userId),
+         AssignedAt=COALESCE(AssignedAt,UTC_TIMESTAMP(0)),
+         CompletedAt=UTC_TIMESTAMP(0)
+     WHERE PostBookingId=:postBookingId AND TaskType='Intake review' AND TaskStatus<>'Completed'`,
+    { postBookingId, userId },
+  );
+  if (affectedRows(result) !== 1) {
+    throw new AppError(409, 'The intake review task is no longer pending.', 'INTAKE_TASK_NOT_PENDING');
+  }
+}
+
+async function requireWorkflowStatus(
+  connection: DbConnection,
+  postBookingId: number,
+  workflowStatus: string,
+  message: string,
+  code: string,
+) {
+  const row = await getCaseForUpdate(connection, postBookingId);
+  if (row.WorkflowStatus !== workflowStatus) throw new AppError(409, message, code);
+}
+
+async function requireNoPendingPaymentRequest(connection: DbConnection, postBookingId: number) {
+  const [rows] = await connection.query(
+    `SELECT TaskId FROM postbookingtasks
+     WHERE PostBookingId=:postBookingId AND TaskType='Payment request'
+       AND TaskStatus<>'Completed'
+     LIMIT 1`,
+    { postBookingId },
+  );
+  if ((rows as unknown[]).length) {
+    throw new AppError(409, 'Accounts must record the payment request before confirming payment.', 'PAYMENT_REQUEST_REQUIRED');
   }
 }
 
@@ -1007,9 +1221,39 @@ postbookingRouter.get('/', async (_req, res, next) => {
       LEFT JOIN users u ON u.UserId=t.AssignedToUserId
       LEFT JOIN flightlegs l ON l.FlightLegId=t.FlightLegId
       ORDER BY t.PostBookingId,t.TaskId;
+
+      SELECT request.PaymentRequestId,request.PostBookingId,request.RequestType,request.PaymentPlan,
+             request.TotalAmountMinor,request.AmountDueMinor,request.DepositAmountMinor,request.RequestChannel,
+             request.RequestStatus,request.RequestedAt,requestedBy.FullName AS RequestedBy,
+             request.CompletedAt,completedBy.FullName AS CompletedBy
+      FROM postbookingpaymentrequests request
+      LEFT JOIN users requestedBy ON requestedBy.UserId=request.RequestedByUserId
+      LEFT JOIN users completedBy ON completedBy.UserId=request.CompletedByUserId
+      ORDER BY request.PostBookingId,request.PaymentRequestId;
+
+      SELECT payment.PostBookingPaymentId,payment.PostBookingId,payment.PaymentRequestId,payment.PaymentType,
+             payment.AmountMinor,payment.ConfirmedAt,confirmedBy.FullName AS ConfirmedBy
+      FROM postbookingpayments payment
+      JOIN users confirmedBy ON confirmedBy.UserId=payment.ConfirmedByUserId
+      ORDER BY payment.PostBookingId,payment.PostBookingPaymentId;
+
+      SELECT PostBookingId,RequestChannel,RequestedAt,requestedBy.FullName AS RequestedBy,
+             PassportReceiptChannel,PassportReceivedAt
+      FROM postbookingdocumentcollections collection
+      LEFT JOIN users requestedBy ON requestedBy.UserId=collection.RequestedByUserId
+      ORDER BY PostBookingId;
+
+      SELECT documents.PostBookingId,documents.PetId,documents.VaccinationReceiptChannel,
+             documents.MicrochipReceiptChannel,documents.RabiesReportReceiptChannel
+      FROM postbookingpetdocuments documents
+      ORDER BY documents.PostBookingId,documents.PetId;
+
+      SELECT PostBookingId,PetId,CountryCode,RequirementStatus
+      FROM postbookingrabiesrequirements
+      ORDER BY PostBookingId,PetId,CountryCode;
     `));
     const recordsets = result[0] as unknown as Array<Array<Record<string, unknown>>>;
-    if (recordsets.length !== 13) throw new Error('Post-Booking API returned an incomplete response.');
+    if (recordsets.length !== 18) throw new Error('Post-Booking API returned an incomplete response.');
     sendSuccess(res, {
       items: recordsets[0],
       pets: recordsets[1],
@@ -1024,6 +1268,11 @@ postbookingRouter.get('/', async (_req, res, next) => {
       transferPets: recordsets[10],
       receivers: recordsets[11],
       tasks: recordsets[12],
+      paymentRequests: recordsets[13],
+      payments: recordsets[14],
+      documentCollections: recordsets[15],
+      petDocuments: recordsets[16],
+      rabiesRequirements: recordsets[17],
     });
   } catch (error) {
     next(error);
@@ -1033,14 +1282,100 @@ postbookingRouter.get('/', async (_req, res, next) => {
 postbookingRouter.post('/:postBookingId/approve', async (req, res, next) => {
   try {
     const postBookingId = idSchema.parse(req.params.postBookingId);
-    await withConnection(async (db) => {
-      await ensureCaseIsActive(db, postBookingId);
-      await new sql.Request(db)
-        .input('PostBookingId', sql.Int, postBookingId)
-        .input('ApprovedByUserId', sql.Int, req.authUser!.userId)
-        .execute('usp_ApproveIntake');
+    await withTransaction(async (connection) => {
+      const current = await getCaseForUpdate(connection, postBookingId);
+      if (current.WorkflowStatus !== 'PendingReview') {
+        throw new AppError(409, 'Only cases pending intake review can be approved.', 'INTAKE_NOT_PENDING');
+      }
+
+      const [result] = await connection.query(
+        `UPDATE postbookings
+         SET WorkflowStatus='AwaitingDownPayment',
+             ApprovedByUserId=:userId,
+             ApprovedAt=UTC_TIMESTAMP(0)
+         WHERE PostBookingId=:postBookingId AND WorkflowStatus='PendingReview' AND CaseStatus='Active'`,
+        { postBookingId, userId: req.authUser!.userId },
+      );
+      if (affectedRows(result) !== 1) {
+        throw new AppError(409, 'Only cases pending intake review can be approved.', 'INTAKE_NOT_PENDING');
+      }
+
+      await completeIntakeReview(connection, postBookingId, req.authUser!.userId);
+      await connection.query(
+        `INSERT INTO postbookingtasks (PostBookingId,TaskType,AssignedTeam)
+         VALUES (:postBookingId,'Payment request','Accounts')`,
+        { postBookingId },
+      );
     });
     sendSuccess(res, { postBookingId }, 200, 'Intake approved');
+  } catch (error) {
+    next(error);
+  }
+});
+
+postbookingRouter.post('/:postBookingId/record-payment-request', requireRole('Accounts'), async (req, res, next) => {
+  try {
+    const postBookingId = idSchema.parse(req.params.postBookingId);
+    const input = paymentRequestSchema.parse(req.body);
+    const amountDueMinor = input.plan === 'full' ? input.totalAmountMinor : input.depositAmountMinor;
+    await withTransaction(async (connection) => {
+      await requireWorkflowStatus(
+        connection,
+        postBookingId,
+        'AwaitingDownPayment',
+        'The case is not awaiting an Accounts payment request.',
+        'CASE_NOT_AWAITING_PAYMENT_REQUEST',
+      );
+
+      const [existingRequests] = await connection.query(
+        `SELECT PaymentRequestId FROM postbookingpaymentrequests
+         WHERE PostBookingId=:postBookingId AND RequestType='Initial' LIMIT 1`,
+        { postBookingId },
+      );
+      if ((existingRequests as unknown[]).length) {
+        throw new AppError(409, 'An initial payment request has already been recorded.', 'PAYMENT_REQUEST_ALREADY_RECORDED');
+      }
+
+      await connection.query(
+        `INSERT INTO postbookingpaymentrequests
+           (PostBookingId,RequestType,PaymentPlan,TotalAmountMinor,AmountDueMinor,DepositAmountMinor,
+            RequestChannel,RequestedByUserId)
+         VALUES
+           (:postBookingId,'Initial',:plan,:totalAmountMinor,:amountDueMinor,:depositAmountMinor,
+            :requestChannel,:userId)`,
+        {
+          postBookingId,
+          plan: input.plan === 'full' ? 'Full' : 'Deposit',
+          totalAmountMinor: input.totalAmountMinor,
+          amountDueMinor,
+          depositAmountMinor: input.depositAmountMinor,
+          requestChannel: input.requestChannel,
+          userId: req.authUser!.userId,
+        },
+      );
+
+      const [result] = await connection.query(
+        `UPDATE postbookingtasks
+         SET TaskStatus='Completed',
+             AssignedToUserId=:userId,
+             AssignedAt=COALESCE(AssignedAt,UTC_TIMESTAMP(0)),
+             StartedAt=COALESCE(StartedAt,UTC_TIMESTAMP(0)),
+             CompletedAt=UTC_TIMESTAMP(0)
+         WHERE PostBookingId=:postBookingId AND TaskType='Payment request'
+           AND TaskStatus IN ('Queued','Assigned','InProgress')`,
+        { postBookingId, userId: req.authUser!.userId },
+      );
+      if (affectedRows(result) !== 1) {
+        throw new AppError(409, 'There is no pending Accounts payment request to record.', 'PAYMENT_REQUEST_NOT_PENDING');
+      }
+
+      await connection.query(
+        `INSERT INTO postbookingtasks (PostBookingId,TaskType,AssignedTeam)
+         VALUES (:postBookingId,'Payment confirmation','Accounts')`,
+        { postBookingId },
+      );
+    });
+    sendSuccess(res, { postBookingId }, 200, 'Payment request recorded');
   } catch (error) {
     next(error);
   }
@@ -1049,14 +1384,284 @@ postbookingRouter.post('/:postBookingId/approve', async (req, res, next) => {
 postbookingRouter.post('/:postBookingId/confirm-down-payment', requireRole('Accounts'), async (req, res, next) => {
   try {
     const postBookingId = idSchema.parse(req.params.postBookingId);
-    await withConnection(async (db) => {
-      await ensureCaseIsActive(db, postBookingId);
-      await new sql.Request(db)
-        .input('PostBookingId', sql.Int, postBookingId)
-        .input('ConfirmedByUserId', sql.Int, req.authUser!.userId)
-        .execute('usp_ConfirmDownPayment');
+    const input = paymentReceiptSchema.parse(req.body);
+    await withTransaction(async (connection) => {
+      await requireWorkflowStatus(
+        connection,
+        postBookingId,
+        'AwaitingDownPayment',
+        'The case is not awaiting initial payment.',
+        'CASE_NOT_AWAITING_PAYMENT',
+      );
+      await requireNoPendingPaymentRequest(connection, postBookingId);
+
+      const [requestRows] = await connection.query(
+        `SELECT PaymentRequestId,PaymentPlan,TotalAmountMinor,AmountDueMinor,DepositAmountMinor,RequestStatus
+         FROM postbookingpaymentrequests
+         WHERE PostBookingId=:postBookingId AND RequestType='Initial'
+         ORDER BY PaymentRequestId DESC LIMIT 1 FOR UPDATE`,
+        { postBookingId },
+      );
+      const request = (requestRows as Array<{
+        PaymentRequestId: number;
+        PaymentPlan: 'Full' | 'Deposit';
+        TotalAmountMinor: number | string;
+        AmountDueMinor: number | string;
+        DepositAmountMinor: number | string | null;
+        RequestStatus: 'Pending' | 'Completed';
+      }>)[0];
+      if (!request || request.RequestStatus !== 'Pending') {
+        throw new AppError(409, 'There is no pending initial payment request.', 'INITIAL_PAYMENT_REQUEST_NOT_PENDING');
+      }
+      if (input.receiptType === 'deposit' && request.PaymentPlan !== 'Deposit') {
+        throw new AppError(422, 'A down payment can only be confirmed for a deposit plan.', 'INVALID_PAYMENT_RECEIPT');
+      }
+      const amountMinor = input.receiptType === 'full'
+        ? Number(request.TotalAmountMinor)
+        : Number(request.DepositAmountMinor);
+
+      const [result] = await connection.query(
+        `UPDATE postbookings
+         SET WorkflowStatus='OperationsActive',
+             DownPaymentConfirmedByUserId=:userId,
+             DownPaymentConfirmedAt=UTC_TIMESTAMP(0)
+         WHERE PostBookingId=:postBookingId
+           AND WorkflowStatus='AwaitingDownPayment' AND CaseStatus='Active'`,
+        { postBookingId, userId: req.authUser!.userId },
+      );
+      if (affectedRows(result) !== 1) {
+        throw new AppError(409, 'The case is no longer awaiting initial payment.', 'CASE_NOT_AWAITING_PAYMENT');
+      }
+
+      await connection.query(
+        `INSERT INTO postbookingpayments
+           (PostBookingId,PaymentRequestId,PaymentType,AmountMinor,ConfirmedByUserId)
+         VALUES (:postBookingId,:paymentRequestId,'Initial',:amountMinor,:userId)`,
+        {
+          postBookingId,
+          paymentRequestId: request.PaymentRequestId,
+          amountMinor,
+          userId: req.authUser!.userId,
+        },
+      );
+      await connection.query(
+        `UPDATE postbookingpaymentrequests
+         SET RequestStatus='Completed',CompletedByUserId=:userId,CompletedAt=UTC_TIMESTAMP(0)
+         WHERE PaymentRequestId=:paymentRequestId`,
+        { userId: req.authUser!.userId, paymentRequestId: request.PaymentRequestId },
+      );
+
+      const [taskResult] = await connection.query(
+        `UPDATE postbookingtasks
+         SET TaskStatus='Completed',
+             AssignedToUserId=:userId,
+             AssignedAt=COALESCE(AssignedAt,UTC_TIMESTAMP(0)),
+             StartedAt=COALESCE(StartedAt,UTC_TIMESTAMP(0)),
+             CompletedAt=UTC_TIMESTAMP(0)
+         WHERE PostBookingId=:postBookingId AND TaskType='Payment confirmation'
+           AND TaskStatus IN ('Queued','Assigned','InProgress')`,
+        { postBookingId, userId: req.authUser!.userId },
+      );
+      if (affectedRows(taskResult) !== 1) {
+        throw new AppError(409, 'There is no pending Accounts payment confirmation to complete.', 'PAYMENT_CONFIRMATION_NOT_PENDING');
+      }
     });
     sendSuccess(res, { postBookingId }, 200, 'Down payment confirmed');
+  } catch (error) {
+    next(error);
+  }
+});
+
+postbookingRouter.post('/:postBookingId/record-pending-payment-request', requireRole('Accounts'), async (req, res, next) => {
+  try {
+    const postBookingId = idSchema.parse(req.params.postBookingId);
+    const input = balanceRequestSchema.parse(req.body);
+    await withTransaction(async (connection) => {
+      await requireWorkflowStatus(
+        connection,
+        postBookingId,
+        'OperationsActive',
+        'The case is not active for Operations.',
+        'CASE_NOT_ACTIVE',
+      );
+      const [initialRows] = await connection.query(
+        `SELECT PaymentRequestId,TotalAmountMinor
+         FROM postbookingpaymentrequests
+         WHERE PostBookingId=:postBookingId AND RequestType='Initial' AND RequestStatus='Completed'
+         ORDER BY PaymentRequestId DESC LIMIT 1`,
+        { postBookingId },
+      );
+      const initialRequest = (initialRows as Array<{
+        PaymentRequestId: number;
+        TotalAmountMinor: number | string;
+      }>)[0];
+      if (!initialRequest) {
+        throw new AppError(409, 'Confirm the initial payment before requesting the balance.', 'INITIAL_PAYMENT_REQUIRED');
+      }
+
+      const [appointmentRows] = await connection.query(
+        `SELECT MoccaeVisitId FROM moccaevisits
+         WHERE PostBookingId=:postBookingId AND ScheduledAt IS NOT NULL
+           AND ClientConfirmationStatus='Confirmed'
+         LIMIT 1`,
+        { postBookingId },
+      );
+      if (!(appointmentRows as unknown[]).length) {
+        throw new AppError(409, 'Record the client’s MOCCAE appointment confirmation before requesting the balance.', 'MOCCAE_CONFIRMATION_REQUIRED');
+      }
+
+      const [paymentRows] = await connection.query(
+        `SELECT COALESCE(SUM(AmountMinor),0) AS PaidAmountMinor
+         FROM postbookingpayments WHERE PostBookingId=:postBookingId`,
+        { postBookingId },
+      );
+      const paidAmountMinor = Number((paymentRows as Array<{ PaidAmountMinor: number | string }>)[0]?.PaidAmountMinor ?? 0);
+      const totalAmountMinor = Number(initialRequest.TotalAmountMinor);
+      const outstandingMinor = totalAmountMinor - paidAmountMinor;
+      if (outstandingMinor <= 0) {
+        throw new AppError(409, 'The case has no outstanding balance.', 'NO_OUTSTANDING_BALANCE');
+      }
+      if (input.amountMinor !== outstandingMinor) {
+        throw new AppError(422, 'Enter the exact outstanding balance.', 'INVALID_OUTSTANDING_AMOUNT');
+      }
+      const [pendingRows] = await connection.query(
+        `SELECT PaymentRequestId FROM postbookingpaymentrequests
+         WHERE PostBookingId=:postBookingId AND RequestType='Balance' AND RequestStatus='Pending'
+         LIMIT 1 FOR UPDATE`,
+        { postBookingId },
+      );
+      if ((pendingRows as unknown[]).length) {
+        throw new AppError(409, 'A pending balance request already exists.', 'BALANCE_REQUEST_ALREADY_PENDING');
+      }
+
+      await connection.query(
+        `INSERT INTO postbookingpaymentrequests
+           (PostBookingId,RequestType,PaymentPlan,TotalAmountMinor,AmountDueMinor,DepositAmountMinor,
+            RequestChannel,RequestedByUserId)
+         VALUES (:postBookingId,'Balance',NULL,:totalAmountMinor,:amountMinor,NULL,:requestChannel,:userId)`,
+        {
+          postBookingId,
+          totalAmountMinor,
+          amountMinor: input.amountMinor,
+          requestChannel: input.requestChannel,
+          userId: req.authUser!.userId,
+        },
+      );
+    });
+    sendSuccess(res, { postBookingId }, 200, 'Pending payment request recorded');
+  } catch (error) {
+    next(error);
+  }
+});
+
+postbookingRouter.post('/:postBookingId/confirm-pending-payment', requireRole('Accounts'), async (req, res, next) => {
+  try {
+    const postBookingId = idSchema.parse(req.params.postBookingId);
+    const input = z.object({ received: z.literal(true) }).parse(req.body);
+    await withTransaction(async (connection) => {
+      await requireWorkflowStatus(
+        connection,
+        postBookingId,
+        'OperationsActive',
+        'The case is not active for Operations.',
+        'CASE_NOT_ACTIVE',
+      );
+      const [requestRows] = await connection.query(
+        `SELECT PaymentRequestId,TotalAmountMinor,AmountDueMinor
+         FROM postbookingpaymentrequests
+         WHERE PostBookingId=:postBookingId AND RequestType='Balance' AND RequestStatus='Pending'
+         ORDER BY PaymentRequestId DESC LIMIT 1 FOR UPDATE`,
+        { postBookingId },
+      );
+      const request = (requestRows as Array<{
+        PaymentRequestId: number;
+        TotalAmountMinor: number | string;
+        AmountDueMinor: number | string;
+      }>)[0];
+      if (!request) {
+        throw new AppError(409, 'There is no pending balance payment request.', 'BALANCE_REQUEST_NOT_PENDING');
+      }
+      const [paymentRows] = await connection.query(
+        `SELECT COALESCE(SUM(AmountMinor),0) AS PaidAmountMinor
+         FROM postbookingpayments WHERE PostBookingId=:postBookingId`,
+        { postBookingId },
+      );
+      const paidAmountMinor = Number((paymentRows as Array<{ PaidAmountMinor: number | string }>)[0]?.PaidAmountMinor ?? 0);
+      const outstandingMinor = Number(request.TotalAmountMinor) - paidAmountMinor;
+      if (outstandingMinor !== Number(request.AmountDueMinor)) {
+        throw new AppError(409, 'The outstanding balance changed after this request was recorded.', 'BALANCE_AMOUNT_CHANGED');
+      }
+
+      await connection.query(
+        `INSERT INTO postbookingpayments
+           (PostBookingId,PaymentRequestId,PaymentType,AmountMinor,ConfirmedByUserId)
+         VALUES (:postBookingId,:paymentRequestId,'Balance',:amountMinor,:userId)`,
+        {
+          postBookingId,
+          paymentRequestId: request.PaymentRequestId,
+          amountMinor: outstandingMinor,
+          userId: req.authUser!.userId,
+        },
+      );
+      await connection.query(
+        `UPDATE postbookingpaymentrequests
+         SET RequestStatus='Completed',CompletedByUserId=:userId,CompletedAt=UTC_TIMESTAMP(0)
+         WHERE PaymentRequestId=:paymentRequestId`,
+        { userId: req.authUser!.userId, paymentRequestId: request.PaymentRequestId },
+      );
+    });
+    sendSuccess(res, { postBookingId }, 200, 'Pending payment confirmed');
+  } catch (error) {
+    next(error);
+  }
+});
+
+postbookingRouter.put('/:postBookingId/documents', async (req, res, next) => {
+  try {
+    const postBookingId = idSchema.parse(req.params.postBookingId);
+    const { documents } = documentsBodySchema.parse(req.body);
+    await withTransaction(async (connection) => {
+      await requireWorkflowStatus(
+        connection,
+        postBookingId,
+        'OperationsActive',
+        'Documents Collection is available after initial payment confirmation.',
+        'CASE_NOT_ACTIVE',
+      );
+      await saveDocuments(connection, postBookingId, req.authUser!.userId, documents);
+    });
+    sendSuccess(res, { postBookingId }, 200, 'Documents checklist saved');
+  } catch (error) {
+    next(error);
+  }
+});
+
+postbookingRouter.post('/:postBookingId/cancel-intake', async (req, res, next) => {
+  try {
+    const postBookingId = idSchema.parse(req.params.postBookingId);
+    const input = intakeCancellationSchema.parse(req.body);
+    await withTransaction(async (connection) => {
+      const current = await getCaseForUpdate(connection, postBookingId);
+      if (current.WorkflowStatus !== 'PendingReview') {
+        throw new AppError(409, 'Only cases pending intake review can be cancelled.', 'INTAKE_NOT_PENDING');
+      }
+
+      const [result] = await connection.query(
+        `UPDATE postbookings
+         SET CaseStatus='Cancelled',
+             CancellationDate=UTC_TIMESTAMP(0),
+             CancellationReason=:reason,
+             CancelledBy='cancelled_by_operations',
+             CancelledByUserId=:userId
+         WHERE PostBookingId=:postBookingId AND WorkflowStatus='PendingReview' AND CaseStatus='Active'`,
+        { postBookingId, reason: input.reason, userId: req.authUser!.userId },
+      );
+      if (affectedRows(result) !== 1) {
+        throw new AppError(409, 'Only cases pending intake review can be cancelled.', 'INTAKE_NOT_PENDING');
+      }
+      await completeIntakeReview(connection, postBookingId, req.authUser!.userId);
+    });
+    sendSuccess(res, { postBookingId, caseStatus: 'Cancelled' }, 200, 'Intake cancelled and returned to Pre-Booking');
   } catch (error) {
     next(error);
   }

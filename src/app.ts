@@ -26,6 +26,7 @@ app.use((req, res, next) => {
 app.use(cors({
   origin: (origin, callback) => callback(null, Boolean(origin && env.corsOrigins.includes(origin))),
   credentials: true,
+  exposedHeaders: ['Date'],
 }));
 app.use(express.json({ limit: '1mb' }));
 app.use(cookieParser());

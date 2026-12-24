@@ -46,6 +46,9 @@ export const errorHandler = (error: unknown, _req: Request, res: Response, _next
     return sendFailure(res, 422, 'Validation failed');
   }
   if (error instanceof AppError) {
+    if (error.code === 'INVALID_CREDENTIALS') {
+      return sendFailure(res, error.status, error.message, '101');
+    }
     return sendFailure(res, error.status, error.message);
   }
   const constraintFailure = databaseConstraintFailure(error);

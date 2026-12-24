@@ -1,7 +1,6 @@
 import { Router, type NextFunction, type Request, type Response } from 'express';
 import z from 'zod';
 import argon2 from 'argon2';
-import bcrypt from 'bcryptjs';
 import { env } from '../../config/env.js';
 import { withConnection } from '../../shared/db/pool.js';
 import { AppError } from '../../shared/errors/AppError.js';
@@ -69,19 +68,9 @@ authRouter.post('/login', (req, res, next) => {
       await argon2.hash(input.password);
       throw new AppError(401, 'Invalid email or password', 'INVALID_CREDENTIALS');
     }
-    let passwordMatches = false;
-    if (String(row.PasswordHash).startsWith('$argon2')) {
-      passwordMatches = await argon2.verify(row.PasswordHash, input.password);
-    } else {
-      passwordMatches = await bcrypt.compare(input.password, row.PasswordHash);
-      if (passwordMatches) {
-        const passwordHash = await argon2.hash(input.password);
-        await withConnection(async (db) => db.execute(
-          'UPDATE users SET PasswordHash=:passwordHash WHERE UserId=:userId',
-          { userId: row.UserId, passwordHash },
-        ));
-      }
-    }
+    const storedHash = String(row.PasswordHash);
+    const passwordMatches = storedHash.startsWith('$argon2')
+      && await argon2.verify(storedHash, input.password);
     if (!passwordMatches) {
       throw new AppError(401, 'Invalid email or password', 'INVALID_CREDENTIALS');
     }
