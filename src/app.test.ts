@@ -11,7 +11,15 @@ import {
   registerLatestTokenSession,
 } from './shared/auth/tokenSessionStore.js';
 
-const { mockUsers, mockSqlStatements, mockSqlParams, mockFlightLookupRows } = vi.hoisted(() => ({
+const {
+  mockUsers,
+  mockSqlStatements,
+  mockSqlParams,
+  mockSqlQueries,
+  mockSqlQueryParams,
+  mockPromotion,
+  mockFlightLookupRows,
+} = vi.hoisted(() => ({
   mockUsers: new Map<number, {
     UserId: number;
     FullName: string;
@@ -22,6 +30,9 @@ const { mockUsers, mockSqlStatements, mockSqlParams, mockFlightLookupRows } = vi
   }>(),
   mockSqlStatements: [] as string[],
   mockSqlParams: [] as Array<Record<string, unknown>>,
+  mockSqlQueries: [] as string[],
+  mockSqlQueryParams: [] as Array<Record<string, unknown>>,
+  mockPromotion: { direction: 'Export', exists: false },
   mockFlightLookupRows: [] as Array<Record<string, unknown>>,
 }));
 
@@ -44,14 +55,32 @@ vi.mock('./shared/db/pool.js', () => {
     }
     return [[], []];
   };
+  const query = async (sql: string, params: Record<string, unknown> = {}) => {
+    mockSqlQueries.push(sql);
+    mockSqlQueryParams.push(params);
+    return [Array.from({ length: 18 }, () => []), []];
+  };
 
   return {
     withConnection: async <T>(operation: (db: { execute: typeof execute }) => Promise<T>) =>
-      operation({ execute }),
-    withTransaction: async () => {
-      throw new Error('Unexpected transaction in authentication tests');
-    },
-    pool: { execute },
+      operation({ execute, query }),
+    withTransaction: async <T>(operation: (tx: { execute: typeof execute }) => Promise<T>) =>
+      operation({
+        execute: async (sql: string, params: Record<string, unknown> = {}) => {
+          mockSqlStatements.push(sql);
+          mockSqlParams.push(params);
+          if (sql.includes('SELECT MovementDirection')) {
+            return [[{ MovementDirection: mockPromotion.direction }], []];
+          }
+          if (sql.includes('SELECT PostBookingId FROM postbookings')) {
+            return [mockPromotion.exists ? [{ PostBookingId: 88 }] : [], []];
+          }
+          if (sql.includes('INSERT INTO postbookings')) return [{ insertId: 88 }, []];
+          if (sql.includes('fn_CaseReference')) return [[{ CaseRef: 'SP-0088' }], []];
+          return [[], []];
+        },
+      }),
+    pool: { execute, query },
   };
 });
 
@@ -121,10 +150,80 @@ afterEach(() => {
   mockUsers.clear();
   mockSqlStatements.length = 0;
   mockSqlParams.length = 0;
+  mockSqlQueries.length = 0;
+  mockSqlQueryParams.length = 0;
+  mockPromotion.direction = 'Export';
+  mockPromotion.exists = false;
   mockFlightLookupRows.length = 0;
 });
 
 describe('API authentication and response envelope', () => {
+  it('creates a Pending Review intake handoff only when an Export Pre-Booking is promoted', async () => {
+    const accessToken = registerTestAccessToken({
+      userId: 7,
+      email: 'prebooking@sandypaws.example',
+      role: 'PreBooking',
+      name: 'Pre-Booking Tester',
+    });
+    const response = await fetch(`${baseUrl}/api/v1/prebookings/17/promote`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${accessToken}` },
+    });
+    const body = await response.json();
+
+    expect(response.status).toBe(201);
+    expect(body.responseData).toMatchObject({
+      preBookingId: 17,
+      postBookingId: 88,
+      caseRef: 'SP-0088',
+    });
+    expect(mockSqlStatements.some((sql) =>
+      sql.includes("VALUES (:postBookingId,'Intake review','PostBooking')"))).toBe(true);
+
+    mockPromotion.direction = 'Import';
+    const importResponse = await fetch(`${baseUrl}/api/v1/prebookings/18/promote`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${accessToken}` },
+    });
+    expect(importResponse.status).toBe(409);
+  });
+
+  it('applies the Accounts prerequisite gate in the backend worklist query', async () => {
+    const accessToken = registerTestAccessToken({
+      userId: 7,
+      email: 'accounts@sandypaws.example',
+      role: 'Accounts',
+      name: 'Accounts Tester',
+    });
+    const response = await fetch(`${baseUrl}/api/v1/postbookings?department=Accounts`, {
+      headers: { Authorization: `Bearer ${accessToken}` },
+    });
+
+    expect(response.status).toBe(200);
+    expect(mockSqlQueryParams.at(-1)).toEqual({ department: 'Accounts' });
+    expect(mockSqlQueries.at(-1)).toContain("pb.WorkflowStatus='AwaitingDownPayment'");
+    expect(mockSqlQueries.at(-1)).not.toContain("pb.WorkflowStatus='PendingReview'");
+    expect(mockSqlQueries.at(-1)).toContain("visit.ClientConfirmationStatus='Confirmed'");
+    expect(mockSqlQueries.at(-1)).toContain('payment.AmountMinor');
+  });
+
+  it('excludes Pending Review intake from the Post-Booking worklist', async () => {
+    const accessToken = registerTestAccessToken({
+      userId: 7,
+      email: 'operations@sandypaws.example',
+      role: 'Operations',
+      name: 'Operations Tester',
+    });
+    const response = await fetch(`${baseUrl}/api/v1/postbookings?department=Post-Booking`, {
+      headers: { Authorization: `Bearer ${accessToken}` },
+    });
+
+    expect(response.status).toBe(200);
+    expect(mockSqlQueryParams.at(-1)).toEqual({ department: 'Post-Booking' });
+    expect(mockSqlQueries.at(-1)).not.toContain("pb.WorkflowStatus='PendingReview'");
+    expect(mockSqlQueries.at(-1)).toContain("pb.WorkflowStatus='OperationsActive'");
+  });
+
   it('wraps public health data in the standard success envelope', async () => {
     const response = await fetch(`${baseUrl}/api/health`);
     const body = await response.json();

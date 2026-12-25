@@ -53,12 +53,17 @@ prebookingRouter.get('/catalogs', async (_req, res, next) => {
       JOIN breeds b ON b.BreedId=bv.BreedId
       JOIN vaccines v ON v.VaccineId=bv.VaccineId
       ORDER BY b.PetType,b.BreedName,v.VaccineName;
+      SELECT Category,ParentCode,OptionCode,OptionLabel,SortOrder
+      FROM referenceoptions
+      WHERE IsActive=1
+      ORDER BY Category,SortOrder,OptionLabel;
     `));
     const recordsets = result[0] as unknown as Array<Array<Record<string, unknown>>>;
     sendSuccess(res, {
       breeds: recordsets[0],
       vaccines: recordsets[1],
       breedVaccines: recordsets[2],
+      referenceOptions: recordsets[3],
     });
   } catch (error) {
     next(error);
@@ -137,6 +142,56 @@ prebookingRouter.get('/', async (req, res, next) => {
       checklists: recordsets[2],
       journeys: recordsets[3],
     });
+  } catch (error) {
+    next(error);
+  }
+});
+
+prebookingRouter.post('/:preBookingId/promote', async (req, res, next) => {
+  try {
+    const preBookingId = idSchema.parse(req.params.preBookingId);
+    const promoted = await withTransaction(async (tx) => {
+      const [preBookings] = await tx.execute(
+        `SELECT MovementDirection FROM prebookings
+         WHERE PreBookingId=:preBookingId
+         LIMIT 1 FOR UPDATE`,
+        { preBookingId },
+      );
+      const preBooking = (preBookings as Array<{ MovementDirection: string }>)[0];
+      if (!preBooking) throw new AppError(404, 'Pre-Booking not found.', 'PREBOOKING_NOT_FOUND');
+      if (preBooking.MovementDirection !== 'Export') {
+        throw new AppError(409, 'Only export Pre-Bookings can be promoted to Post-Booking.', 'PROMOTION_NOT_ALLOWED');
+      }
+
+      const [existingCases] = await tx.execute(
+        'SELECT PostBookingId FROM postbookings WHERE PreBookingId=:preBookingId LIMIT 1',
+        { preBookingId },
+      );
+      if ((existingCases as Array<{ PostBookingId: number }>).length) {
+        throw new AppError(409, 'This Pre-Booking has already been promoted.', 'ALREADY_PROMOTED');
+      }
+
+      const [inserted] = await tx.execute(
+        'INSERT INTO postbookings (PreBookingId) VALUES (:preBookingId)',
+        { preBookingId },
+      );
+      const postBookingId = (inserted as { insertId: number }).insertId;
+      await tx.execute(
+        `INSERT INTO postbookingtasks (PostBookingId,TaskType,AssignedTeam)
+         VALUES (:postBookingId,'Intake review','PostBooking')`,
+        { postBookingId },
+      );
+      const [references] = await tx.execute(
+        'SELECT fn_CaseReference(:postBookingId) AS CaseRef',
+        { postBookingId },
+      );
+      return {
+        postBookingId,
+        caseRef: (references as Array<{ CaseRef: string }>)[0]?.CaseRef,
+      };
+    });
+
+    sendSuccess(res, { preBookingId, ...promoted }, 201, 'Pre-Booking promoted for intake review');
   } catch (error) {
     next(error);
   }

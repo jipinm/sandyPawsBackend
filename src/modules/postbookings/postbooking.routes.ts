@@ -5,6 +5,7 @@ import { AppError } from '../../shared/errors/AppError.js';
 import { requireAuth, requireRole } from '../../shared/middleware/auth.js';
 import { sendSuccess } from '../../shared/http/response.js';
 import { temporaryLegNumbers } from './flightLegOrder.js';
+import { visitHasExecution, workflowBlocker, type WorkflowReadiness } from './workflowReadiness.js';
 
 const idSchema = z.coerce.number().int().positive();
 const dateSchema = z.string().max(40).optional().default('');
@@ -12,9 +13,9 @@ const text = (max: number) => z.string().max(max).optional().default('');
 const flightLookupSchema = z.object({
   mode: z.enum(['cabin', 'baggage', 'cargo', 'jet']),
   reference: z.string().trim().min(1).max(50),
-  origin: z.string().trim().regex(/^[A-Za-z]{3}$/).optional().default(''),
-  destination: z.string().trim().regex(/^[A-Za-z]{3}$/).optional().default(''),
-  departureDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional().default(''),
+  origin: z.string().trim().refine((value) => value === '' || /^[A-Za-z]{3}$/.test(value)).optional().default(''),
+  destination: z.string().trim().refine((value) => value === '' || /^[A-Za-z]{3}$/.test(value)).optional().default(''),
+  departureDate: z.string().refine((value) => value === '' || /^\d{4}-\d{2}-\d{2}$/.test(value)).optional().default(''),
 });
 
 const outcomeSchema = z.object({
@@ -39,10 +40,10 @@ const taskSchema = z.object({
 const receiverSchema = z.object({
   choice: z.enum(['Client pickup', 'Agent pickup']),
   agent: text(20),
-  status: z.enum(['Pending', 'Confirmed', 'Unavailable']),
+  status: z.enum(['Pending', 'Confirmed', 'Unavailable']).optional().default('Pending'),
   respondedAt: dateSchema,
   responseFor: dateSchema,
-  departureStatus: z.enum(['Pending', 'Confirmed', 'Unavailable']),
+  departureStatus: z.enum(['Pending', 'Confirmed', 'Unavailable']).optional().default('Pending'),
   notifiedAt: dateSchema,
   availability: text(500),
 });
@@ -247,10 +248,127 @@ async function ensureActiveCase(tx: MariaDbTransaction, postBookingId: number) {
   }
 }
 
+async function loadWorkflowReadiness(
+  connection: DbConnection,
+  postBookingId: number,
+): Promise<WorkflowReadiness> {
+  const [rows] = await connection.query(
+    `SELECT p.TravelMode,
+       (SELECT COUNT(*) FROM exportjourneys journey
+        WHERE journey.PostBookingId=pb.PostBookingId) AS JourneyCount,
+       (SELECT COUNT(*) FROM exportjourneys journey
+        WHERE journey.PostBookingId=pb.PostBookingId
+          AND NOT EXISTS (
+            SELECT 1 FROM flightlegs leg
+            WHERE leg.JourneyId=journey.JourneyId
+              AND leg.CarrierName IS NOT NULL AND leg.FlightNumber IS NOT NULL
+              AND leg.ScheduledDepartureAt IS NOT NULL AND leg.ScheduledArrivalAt IS NOT NULL
+          )) AS UnbookedJourneyCount,
+       (SELECT COALESCE(MAX(request.TotalAmountMinor),0)
+        FROM postbookingpaymentrequests request
+        WHERE request.PostBookingId=pb.PostBookingId AND request.RequestType='Initial') AS TotalAmountMinor,
+       (SELECT COALESCE(SUM(payment.AmountMinor),0)
+        FROM postbookingpayments payment
+        WHERE payment.PostBookingId=pb.PostBookingId) AS PaidAmountMinor,
+       EXISTS (
+         SELECT 1 FROM postbookingdocumentcollections collection
+         WHERE collection.PostBookingId=pb.PostBookingId
+           AND collection.RequestChannel IS NOT NULL
+           AND collection.PassportReceiptChannel IS NOT NULL
+       ) AS PassportReady,
+       NOT EXISTS (
+         SELECT 1 FROM pets pet
+         WHERE pet.PreBookingId=pb.PreBookingId
+           AND (
+             NOT EXISTS (
+               SELECT 1 FROM postbookingpetdocuments document
+               WHERE document.PostBookingId=pb.PostBookingId AND document.PetId=pet.PetId
+                 AND document.VaccinationReceiptChannel IS NOT NULL
+                 AND document.MicrochipReceiptChannel IS NOT NULL
+             )
+             OR NOT EXISTS (
+               SELECT 1 FROM journeypets assignment
+               JOIN exportjourneys journey ON journey.JourneyId=assignment.JourneyId
+               WHERE journey.PostBookingId=pb.PostBookingId AND assignment.PetId=pet.PetId
+                 AND journey.DestinationCountryCode IS NOT NULL
+             )
+             OR EXISTS (
+               SELECT 1 FROM journeypets assignment
+               JOIN exportjourneys journey ON journey.JourneyId=assignment.JourneyId
+               LEFT JOIN postbookingrabiesrequirements requirement
+                 ON requirement.PostBookingId=pb.PostBookingId
+                AND requirement.PetId=pet.PetId
+                AND requirement.CountryCode=journey.DestinationCountryCode
+               LEFT JOIN postbookingpetdocuments document
+                 ON document.PostBookingId=pb.PostBookingId AND document.PetId=pet.PetId
+               WHERE journey.PostBookingId=pb.PostBookingId AND assignment.PetId=pet.PetId
+                 AND journey.DestinationCountryCode IS NOT NULL
+                 AND (requirement.RequirementStatus IS NULL
+                   OR (requirement.RequirementStatus='required'
+                     AND document.RabiesReportReceiptChannel IS NULL))
+             )
+           )
+       ) AS PetDocumentsReady,
+       EXISTS (
+         SELECT 1 FROM moccaevisits visit
+         WHERE visit.PostBookingId=pb.PostBookingId
+           AND visit.MoccaeVisitId=(
+             SELECT MAX(latest.MoccaeVisitId) FROM moccaevisits latest
+             WHERE latest.PostBookingId=pb.PostBookingId
+           )
+           AND visit.ScheduledAt IS NOT NULL
+           AND visit.ClientConfirmationStatus='Confirmed'
+       ) AS AppointmentConfirmed
+     FROM postbookings pb
+     JOIN prebookings p ON p.PreBookingId=pb.PreBookingId
+     WHERE pb.PostBookingId=:postBookingId`,
+    { postBookingId },
+  );
+  const row = (rows as Array<{
+    TravelMode: string;
+    JourneyCount: number | string;
+    UnbookedJourneyCount: number | string;
+    TotalAmountMinor: number | string;
+    PaidAmountMinor: number | string;
+    PassportReady: number | boolean;
+    PetDocumentsReady: number | boolean;
+    AppointmentConfirmed: number | boolean;
+  }>)[0];
+  if (!row) throw new AppError(404, 'Post-Booking case not found.', 'POSTBOOKING_NOT_FOUND');
+  const land = row.TravelMode === 'LandTransport';
+  return {
+    land,
+    fullyPaid: Number(row.TotalAmountMinor) > 0
+      && Number(row.PaidAmountMinor) >= Number(row.TotalAmountMinor),
+    documentsComplete: Boolean(Number(row.PassportReady) && Number(row.PetDocumentsReady)),
+    appointmentConfirmed: Boolean(Number(row.AppointmentConfirmed)),
+    flightsBooked: Number(row.JourneyCount) > 0 && Number(row.UnbookedJourneyCount) === 0,
+  };
+}
+
+async function requireWorkflowReadiness(
+  connection: DbConnection,
+  postBookingId: number,
+) {
+  const blocker = workflowBlocker(await loadWorkflowReadiness(connection, postBookingId));
+  if (blocker) throw new AppError(409, blocker.message, blocker.code);
+}
+
 function petIdAt(caseItem: z.infer<typeof caseSchema>, index: string) {
   const pet = caseItem.pets[Number(index)];
   if (!pet) throw new AppError(422, 'Select a pet from this case.', 'INVALID_PET');
   return pet.id;
+}
+
+function dateInDubai(value: string) {
+  const date = asDate(value);
+  if (!date) return '';
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Dubai',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(date);
 }
 
 async function saveJourneys(
@@ -269,7 +387,10 @@ async function saveJourneys(
     if (isLand && journey.legs.length) {
       throw new AppError(422, 'Land journeys cannot contain flight legs.', 'LAND_FLIGHT_LEG_UNSUPPORTED');
     }
-    if (!isLand && (!journey.country || !journey.city || !journey.origin || !journey.destination)) {
+    if (!journey.country || !journey.city) {
+      throw new AppError(422, 'Enter the destination country and city for the journey.', 'JOURNEY_DESTINATION_REQUIRED');
+    }
+    if (!isLand && (!journey.origin || !journey.destination)) {
       throw new AppError(422, 'Enter the destination and airport details for the air journey.', 'JOURNEY_ROUTE_REQUIRED');
     }
     if (!isLand && !isBooked && !monthParts.length) {
@@ -321,11 +442,11 @@ async function saveJourneys(
       .input('PlannedTravelYear', sql.SmallInt, !isLand && !isBooked && monthParts.length ? monthParts[0] : null)
       .input('OriginAirportCode', sql.Char(3), isLand ? null : journey.origin.toUpperCase() || null)
       .input('FinalDestinationAirportCode', sql.Char(3), isLand ? null : journey.destination.toUpperCase() || null)
-      .input('DestinationCountryCode', sql.Char(2), isLand ? null : journey.country.toUpperCase() || null)
-      .input('DestinationCity', sql.NVarChar(100), isLand ? null : journey.city || null)
-      .input('DestinationTimeZone', sql.NVarChar(100), isLand ? null : journey.zone || null)
-      .input('PassengerTicketNumber', sql.NVarChar(50), ['cabin', 'baggage'].includes(caseItem.mode) ? journey.ticket || null : null)
-      .input('AirWaybillNumber', sql.NVarChar(50), ['cargo', 'jet'].includes(caseItem.mode) ? journey.awb || null : null)
+      .input('DestinationCountryCode', sql.Char(2), journey.country.toUpperCase() || null)
+      .input('DestinationCity', sql.NVarChar(100), journey.city || null)
+      .input('DestinationTimeZone', sql.NVarChar(100), journey.zone || null)
+      .input('PassengerTicketNumber', sql.NVarChar(50), ['cabin', 'baggage', 'jet'].includes(caseItem.mode) ? journey.ticket || null : null)
+      .input('AirWaybillNumber', sql.NVarChar(50), caseItem.mode === 'cargo' ? journey.awb || null : null)
       .input('CargoFlightType', sql.VarChar(20), caseItem.mode === 'cargo' ? journey.cargoType || null : null)
       .input('LandVehicleType', sql.NVarChar(50), isLand ? journey.vehicle || null : null);
     let journeyId: number;
@@ -530,8 +651,75 @@ async function saveJourneys(
 async function saveVisits(tx: MariaDbTransaction, postBookingId: number, caseItem: z.infer<typeof caseSchema>) {
   for (const visit of caseItem.visits) {
     const arrangement = visit.arrangement === 'PRO Pickup' ? 'SandyPawsTaxi' : 'ClientOfficeVisit';
+    const [existingVisitRows] = visit.id
+      ? await tx.connectionForRequest.query(
+        `SELECT VisitArrangement,ClientConfirmationStatus,ScheduledAt
+         FROM moccaevisits
+         WHERE MoccaeVisitId=:visitId AND PostBookingId=:postBookingId
+         LIMIT 1`,
+        { visitId: visit.id, postBookingId },
+      )
+      : [[]];
+    const existingVisit = (existingVisitRows as Array<{
+      VisitArrangement: string;
+      ClientConfirmationStatus: string;
+      ScheduledAt: Date | string | null;
+    }>)[0];
+    if (visit.id && !existingVisit) {
+      throw new AppError(422, 'The MOCCAE visit does not belong to this case.', 'INVALID_MOCCAE_VISIT');
+    }
+    const sameConfirmedAppointment = Boolean(existingVisit
+      && existingVisit.ClientConfirmationStatus === 'Confirmed'
+      && visit.confirmation === 'Confirmed'
+      && existingVisit.ScheduledAt
+      && asDate(visit.appointment)?.getTime() === new Date(existingVisit.ScheduledAt).getTime());
+    if (arrangement === 'SandyPawsTaxi' && !sameConfirmedAppointment
+      && (!existingVisit || existingVisit.VisitArrangement !== arrangement)) {
+      throw new AppError(409, 'Save the client-confirmed appointment before selecting a visit arrangement.', 'MOCCAE_CONFIRMATION_REQUIRED');
+    }
+    if (existingVisit && existingVisit.VisitArrangement !== arrangement && !sameConfirmedAppointment) {
+      throw new AppError(409, 'Confirm the MOCCAE appointment before changing the visit arrangement.', 'MOCCAE_CONFIRMATION_REQUIRED');
+    }
+    const executionRecorded = visitHasExecution(visit);
+    if (visit.confirmation === 'Confirmed' && !visit.appointment) {
+      throw new AppError(422, 'Set the MOCCAE appointment date and time before confirming it.', 'MOCCAE_APPOINTMENT_REQUIRED');
+    }
+    if (visit.confirmation === 'Declined' && executionRecorded) {
+      throw new AppError(409, 'A visit with recorded attendance or outcomes cannot be declined.', 'MOCCAE_VISIT_ALREADY_EXECUTED');
+    }
+    if (executionRecorded && (visit.confirmation !== 'Confirmed' || !visit.appointment)) {
+      throw new AppError(409, 'Confirm the MOCCAE appointment before recording inspection execution.', 'MOCCAE_CONFIRMATION_REQUIRED');
+    }
+    if (visit.returned && !visit.pickedUp) {
+      throw new AppError(422, 'Mark the pet pickup before recording the drop-off.', 'MOCCAE_PICKUP_REQUIRED');
+    }
+    if (visit.exited && !visit.arrived) {
+      throw new AppError(422, 'Mark the client arrival before recording the departure.', 'MOCCAE_ARRIVAL_REQUIRED');
+    }
+    if (executionRecorded) {
+      const appointmentDay = dateInDubai(visit.appointment);
+      const eventDates = [visit.pickedUp, visit.returned, visit.arrived, visit.exited]
+        .filter(Boolean)
+        .map(dateInDubai);
+      if (!appointmentDay || eventDates.some((date) => date !== appointmentDay)) {
+        throw new AppError(409, 'Inspection attendance and pickup must be recorded on the UAE appointment date.', 'MOCCAE_APPOINTMENT_DAY_REQUIRED');
+      }
+    }
     if (arrangement === 'SandyPawsTaxi' && visit.pickedUp && !visit.task) {
       throw new AppError(422, 'Select a Ground Logistics task before recording the pet pickup time.', 'MOCCAE_TASK_REQUIRED');
+    }
+    if (visit.task) {
+      const [taskRows] = await tx.connectionForRequest.query(
+        `SELECT TaskId FROM postbookingtasks
+         WHERE TaskId=:taskId AND PostBookingId=:postBookingId
+           AND AssignedTeam='GroundLogistics' AND AssignedToUserId IS NOT NULL
+           AND TaskStatus<>'Reassigned'
+         LIMIT 1`,
+        { taskId: Number(visit.task), postBookingId },
+      );
+      if (!(taskRows as unknown[]).length) {
+        throw new AppError(422, 'Select an assigned Ground Logistics task for this case.', 'MOCCAE_TASK_INVALID');
+      }
     }
     if (arrangement === 'SandyPawsTaxi' && visit.pickedUp && visit.returned
       && asDate(visit.returned)! < asDate(visit.pickedUp)!) {
@@ -848,6 +1036,14 @@ async function saveDocuments(
   userId: number,
   documents: z.infer<typeof documentsSchema>,
 ) {
+  const hasReceipt = Boolean(documents.passport)
+    || documents.pets.some((pet) => Boolean(
+      pet.vaccination || pet.microchip || pet.rabiesReport,
+    ));
+  if (hasReceipt && !documents.requestChannel) {
+    throw new AppError(422, 'Record the document request channel before confirming receipt.', 'DOCUMENT_REQUEST_REQUIRED');
+  }
+
   const [petRows] = await connection.query(
     `SELECT pet.PetId FROM pets pet
      JOIN prebookings pre ON pre.PreBookingId=pet.PreBookingId
@@ -1036,10 +1232,19 @@ postbookingRouter.get('/catalogs', async (_req, res, next) => {
       SELECT AgentId,AgentName,CompanyName,PhoneNumber,Email FROM destinationagents ORDER BY AgentName;
       SELECT DestinationHolidayId,CountryCode,RegionOrCity,LocalDate,HolidayName
       FROM destinationholidays ORDER BY CountryCode,LocalDate,HolidayName;
+      SELECT Category,ParentCode,OptionCode,OptionLabel,SortOrder
+      FROM referenceoptions
+      WHERE IsActive=1
+      ORDER BY Category,SortOrder,OptionLabel;
     `));
     const recordsets = result[0] as unknown as Array<Array<Record<string, unknown>>>;
-    if (recordsets.length !== 3) throw new Error('Post-Booking catalogs returned an incomplete response.');
-    sendSuccess(res, { staff: recordsets[0], agents: recordsets[1], holidays: recordsets[2] });
+    if (recordsets.length !== 4) throw new Error('Post-Booking catalogs returned an incomplete response.');
+    sendSuccess(res, {
+      staff: recordsets[0],
+      agents: recordsets[1],
+      holidays: recordsets[2],
+      referenceOptions: recordsets[3],
+    });
   } catch (error) {
     next(error);
   }
@@ -1063,7 +1268,7 @@ postbookingRouter.get('/flights', async (req, res, next) => {
               WHERE lastLeg.JourneyId=j.JourneyId) AS LastLegNumber
       FROM exportjourneys j
       JOIN flightlegs l ON l.JourneyId=j.JourneyId
-      WHERE j.JourneyId IN (
+      JOIN (
         SELECT candidate.JourneyId
         FROM exportjourneys candidate
         WHERE EXISTS (
@@ -1093,7 +1298,7 @@ postbookingRouter.get('/flights', async (req, res, next) => {
           ))
         ORDER BY candidate.JourneyId DESC
         LIMIT 10
-      )
+      ) candidateIds ON candidateIds.JourneyId=j.JourneyId
       ORDER BY j.JourneyId,l.LegNumber;
     `, {
       mode: input.mode,
@@ -1142,8 +1347,9 @@ postbookingRouter.get('/flights', async (req, res, next) => {
   }
 });
 
-postbookingRouter.get('/', async (_req, res, next) => {
+postbookingRouter.get('/', async (req, res, next) => {
   try {
+    const department = z.enum(['', 'Post-Booking', 'Accounts']).parse(req.query.department ?? '');
     const result = await withConnection(async (db) => db.query(`
       SELECT pb.PostBookingId,pb.PreBookingId,fn_CaseReference(pb.PostBookingId) AS CaseRef,
              pb.WorkflowStatus,pb.CaseStatus,pb.CancellationDate,pb.CancellationReason,
@@ -1158,6 +1364,51 @@ postbookingRouter.get('/', async (_req, res, next) => {
       LEFT JOIN users approved ON approved.UserId=pb.ApprovedByUserId
       LEFT JOIN users paid ON paid.UserId=pb.DownPaymentConfirmedByUserId
       LEFT JOIN users cancelled ON cancelled.UserId=pb.CancelledByUserId
+      WHERE :department=''
+         OR (:department='Post-Booking' AND pb.CaseStatus='Active'
+           AND pb.WorkflowStatus='OperationsActive' AND NOT EXISTS (
+             SELECT 1 FROM postbookingpaymentrequests initialRequest
+             WHERE initialRequest.PostBookingId=pb.PostBookingId
+               AND initialRequest.RequestType='Initial'
+               AND initialRequest.PaymentPlan='Deposit'
+               AND initialRequest.RequestStatus='Completed'
+               AND EXISTS (
+                 SELECT 1 FROM moccaevisits visit
+                 WHERE visit.PostBookingId=pb.PostBookingId
+                   AND visit.ClientConfirmationStatus='Confirmed'
+                   AND visit.ScheduledAt IS NOT NULL
+                   AND visit.MoccaeVisitId=(
+                     SELECT MAX(latest.MoccaeVisitId) FROM moccaevisits latest
+                     WHERE latest.PostBookingId=pb.PostBookingId
+                   )
+               )
+               AND (SELECT COALESCE(SUM(payment.AmountMinor),0)
+                    FROM postbookingpayments payment
+                    WHERE payment.PostBookingId=pb.PostBookingId) < initialRequest.TotalAmountMinor
+         ))
+         OR (:department='Accounts' AND pb.CaseStatus='Active' AND (
+           pb.WorkflowStatus='AwaitingDownPayment'
+           OR (pb.WorkflowStatus='OperationsActive' AND EXISTS (
+             SELECT 1 FROM postbookingpaymentrequests initialRequest
+             WHERE initialRequest.PostBookingId=pb.PostBookingId
+               AND initialRequest.RequestType='Initial'
+               AND initialRequest.PaymentPlan='Deposit'
+               AND initialRequest.RequestStatus='Completed'
+               AND EXISTS (
+                 SELECT 1 FROM moccaevisits visit
+                 WHERE visit.PostBookingId=pb.PostBookingId
+                   AND visit.ClientConfirmationStatus='Confirmed'
+                   AND visit.ScheduledAt IS NOT NULL
+                   AND visit.MoccaeVisitId=(
+                     SELECT MAX(latest.MoccaeVisitId) FROM moccaevisits latest
+                     WHERE latest.PostBookingId=pb.PostBookingId
+                   )
+               )
+               AND (SELECT COALESCE(SUM(payment.AmountMinor),0)
+                    FROM postbookingpayments payment
+                    WHERE payment.PostBookingId=pb.PostBookingId) < initialRequest.TotalAmountMinor
+           ))
+         ))
       ORDER BY pb.CreatedAt DESC,pb.PostBookingId DESC;
 
       SELECT p.PetId,p.PreBookingId,p.PetName,p.PetType,b.BreedName,v.VaccineName,pv.Status
@@ -1251,7 +1502,7 @@ postbookingRouter.get('/', async (_req, res, next) => {
       SELECT PostBookingId,PetId,CountryCode,RequirementStatus
       FROM postbookingrabiesrequirements
       ORDER BY PostBookingId,PetId,CountryCode;
-    `));
+    `, { department }));
     const recordsets = result[0] as unknown as Array<Array<Record<string, unknown>>>;
     if (recordsets.length !== 18) throw new Error('Post-Booking API returned an incomplete response.');
     sendSuccess(res, {
@@ -1503,6 +1754,10 @@ postbookingRouter.post('/:postBookingId/record-pending-payment-request', require
         `SELECT MoccaeVisitId FROM moccaevisits
          WHERE PostBookingId=:postBookingId AND ScheduledAt IS NOT NULL
            AND ClientConfirmationStatus='Confirmed'
+          AND MoccaeVisitId=(
+            SELECT MAX(latest.MoccaeVisitId) FROM moccaevisits latest
+            WHERE latest.PostBookingId=:postBookingId
+          )
          LIMIT 1`,
         { postBookingId },
       );
@@ -1737,9 +1992,20 @@ postbookingRouter.put('/:postBookingId/modules/:module', async (req, res, next) 
     await withConnection(async (db) => inTransaction(db, async (tx) => {
       await ensureActiveCase(tx, postBookingId);
       if (module === 'journey') await saveJourneys(tx, postBookingId, req.authUser!.userId, caseItem);
-      if (module === 'moccae') await saveVisits(tx, postBookingId, caseItem);
-      if (module === 'checkin') await saveCheckins(tx, caseItem);
-      if (module === 'receiver') await saveReceivers(tx, postBookingId, req.authUser!.userId, caseItem);
+      if (module === 'moccae') {
+        if (caseItem.visits.some(visitHasExecution)) {
+          await requireWorkflowReadiness(tx.connectionForRequest, postBookingId);
+        }
+        await saveVisits(tx, postBookingId, caseItem);
+      }
+      if (module === 'checkin') {
+        await requireWorkflowReadiness(tx.connectionForRequest, postBookingId);
+        await saveCheckins(tx, caseItem);
+      }
+      if (module === 'receiver') {
+        await requireWorkflowReadiness(tx.connectionForRequest, postBookingId);
+        await saveReceivers(tx, postBookingId, req.authUser!.userId, caseItem);
+      }
       if (module === 'tasks') await saveTasks(tx, postBookingId, caseItem);
     }));
     sendSuccess(res, { postBookingId, module }, 200, 'Post-Booking module saved');

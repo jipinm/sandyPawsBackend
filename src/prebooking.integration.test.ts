@@ -224,8 +224,8 @@ mysqlSuite('MariaDB/MySQL Pre-Booking workflow', () => {
     const exported = await createBooking(exportEmail, '+971501234568', 'Export');
     expect(imported.postBookingId).toBeNull();
     expect(imported.caseRef).toBeNull();
-    expect(exported.postBookingId).toEqual(expect.any(Number));
-    expect(exported.caseRef).toEqual(expect.any(String));
+    expect(exported.postBookingId).toBeNull();
+    expect(exported.caseRef).toBeNull();
 
     const [persistedRows] = await pool.execute(
       `SELECT c.ClientEmail,p.PreBookingId,p.MovementDirection,p.NumberOfPets,
@@ -251,9 +251,8 @@ mysqlSuite('MariaDB/MySQL Pre-Booking workflow', () => {
       .every((row) => row.PetType === 'dog' && row.BreedId === breedId)).toBe(true);
     expect(persisted.filter((row) => row.PetName === 'Explicit vaccine pet')
       .every((row) => row.PetType === 'cat' && row.BreedId === null)).toBe(true);
-    expect(persisted.filter((row) => row.ClientEmail === exportEmail)
-      .every((row) => row.WorkflowStatus === 'PendingReview' && row.TaskType === 'Intake review'
-        && row.TaskStatus === 'Queued')).toBe(true);
+    expect(persisted.every((row) => row.PostBookingId === null && row.WorkflowStatus === null
+      && row.TaskType === null && row.TaskStatus === null)).toBe(true);
     expect(persisted.filter((row) => row.VaccineName === `Default vaccine ${fixtureSuffix}`))
       .toHaveLength(2);
     expect(persisted.filter((row) => row.VaccineName === `Default vaccine ${fixtureSuffix}`)
@@ -284,17 +283,37 @@ mysqlSuite('MariaDB/MySQL Pre-Booking workflow', () => {
     expect(exportItem).toMatchObject({
       ClientEmail: exportEmail,
       MovementDirection: 'Export',
-      PipelineStage: 'PendingReview',
-      PostBookingId: exported.postBookingId,
+      PipelineStage: 'NotHandedOver',
+      PostBookingId: null,
     });
     expect((importStageResult.body.responseData as { items: Array<{ PreBookingId: number }> }).items)
       .toEqual(expect.arrayContaining([expect.objectContaining({ PreBookingId: imported.preBookingId })]));
     expect((importStageResult.body.responseData as { items: Array<{ PreBookingId: number }> }).items)
       .not.toEqual(expect.arrayContaining([expect.objectContaining({ PreBookingId: exported.preBookingId })]));
     expect((exportStageResult.body.responseData as { items: Array<{ PreBookingId: number }> }).items)
-      .toEqual(expect.arrayContaining([expect.objectContaining({ PreBookingId: exported.preBookingId })]));
-    expect((exportStageResult.body.responseData as { items: Array<{ PreBookingId: number }> }).items)
-      .not.toEqual(expect.arrayContaining([expect.objectContaining({ PreBookingId: imported.preBookingId })]));
+      .not.toEqual(expect.arrayContaining([expect.objectContaining({ PreBookingId: exported.preBookingId })]));
+
+    const prePromotionDashboard = await api('/api/v1/dashboard');
+    expect((prePromotionDashboard.body.responseData as { tiles: { PendingIntakeReview: number } })
+      .tiles.PendingIntakeReview).toBe(initialDashboard.tiles.PendingIntakeReview);
+    const promotion = await api(`/api/v1/prebookings/${exported.preBookingId}/promote`, { method: 'POST' });
+    expect(promotion.response.status).toBe(201);
+    const promotedCase = promotion.body.responseData as { postBookingId: number; caseRef: string };
+    expect(promotedCase.postBookingId).toEqual(expect.any(Number));
+
+    const postBookingList = await api('/api/v1/postbookings?department=Post-Booking');
+    const accountsList = await api('/api/v1/postbookings?department=Accounts');
+    const pendingReviewPreBookings = await api('/api/v1/prebookings?stage=PendingReview');
+    expect(pendingReviewPreBookings.response.status).toBe(200);
+    expect((pendingReviewPreBookings.body.responseData as {
+      items: Array<{ PreBookingId: number }>;
+    }).items).toEqual(expect.arrayContaining([
+      expect.objectContaining({ PreBookingId: exported.preBookingId }),
+    ]));
+    expect((postBookingList.body.responseData as { items: Array<{ PostBookingId: number }> }).items)
+      .not.toEqual(expect.arrayContaining([expect.objectContaining({ PostBookingId: promotedCase.postBookingId })]));
+    expect((accountsList.body.responseData as { items: Array<{ PostBookingId: number }> }).items)
+      .not.toEqual(expect.arrayContaining([expect.objectContaining({ PostBookingId: promotedCase.postBookingId })]));
 
     const { response: dashboardResponse, body: dashboardBody } = await api('/api/v1/dashboard');
     expect(dashboardResponse.status).toBe(200);
@@ -340,9 +359,15 @@ mysqlSuite('MariaDB/MySQL Pre-Booking workflow', () => {
     expect(rows).toHaveLength(0);
   }, 30_000);
 
-  it('routes intake cancellation and Accounts payment requests through the required gates', async () => {
+  it('keeps Pending Review out of department worklists until approval hands it to Accounts', async () => {
     const approved = await createBooking(`approved-${fixtureSuffix}@example.test`, '+971501234570', 'Export');
     const cancelled = await createBooking(`cancelled-${fixtureSuffix}@example.test`, '+971501234571', 'Export');
+    const approvedPromotion = await api(`/api/v1/prebookings/${approved.preBookingId}/promote`, { method: 'POST' });
+    const cancelledPromotion = await api(`/api/v1/prebookings/${cancelled.preBookingId}/promote`, { method: 'POST' });
+    expect(approvedPromotion.response.status).toBe(201);
+    expect(cancelledPromotion.response.status).toBe(201);
+    approved.postBookingId = (approvedPromotion.body.responseData as { postBookingId: number }).postBookingId;
+    cancelled.postBookingId = (cancelledPromotion.body.responseData as { postBookingId: number }).postBookingId;
 
     const [promotionRows] = await pool.execute(
       `SELECT pb.PreBookingId,pb.WorkflowStatus,t.TaskType,t.AssignedTeam,t.TaskStatus
@@ -398,6 +423,12 @@ mysqlSuite('MariaDB/MySQL Pre-Booking workflow', () => {
 
     const approval = await api(`/api/v1/postbookings/${approved.postBookingId}/approve`, { method: 'POST' });
     expect(approval.response.status).toBe(200);
+    const postApprovalQueue = await api('/api/v1/postbookings?department=Post-Booking');
+    const accountsPaymentQueue = await api('/api/v1/postbookings?department=Accounts');
+    expect((postApprovalQueue.body.responseData as { items: Array<{ PostBookingId: number }> }).items)
+      .not.toEqual(expect.arrayContaining([expect.objectContaining({ PostBookingId: approved.postBookingId })]));
+    expect((accountsPaymentQueue.body.responseData as { items: Array<{ PostBookingId: number }> }).items)
+      .toEqual(expect.arrayContaining([expect.objectContaining({ PostBookingId: approved.postBookingId })]));
     const [pendingRequestRows] = await pool.execute(
       `SELECT pb.WorkflowStatus,t.TaskType,t.AssignedTeam,t.TaskStatus
        FROM postbookings pb JOIN postbookingtasks t ON t.PostBookingId=pb.PostBookingId
@@ -452,5 +483,11 @@ mysqlSuite('MariaDB/MySQL Pre-Booking workflow', () => {
       WorkflowStatus: 'OperationsActive',
       DownPaymentConfirmedByUserId: expect.any(Number),
     }]);
+    const operationsQueue = await api('/api/v1/postbookings?department=Post-Booking');
+    const accountsBalanceQueue = await api('/api/v1/postbookings?department=Accounts');
+    expect((operationsQueue.body.responseData as { items: Array<{ PostBookingId: number }> }).items)
+      .toEqual(expect.arrayContaining([expect.objectContaining({ PostBookingId: approved.postBookingId })]));
+    expect((accountsBalanceQueue.body.responseData as { items: Array<{ PostBookingId: number }> }).items)
+      .not.toEqual(expect.arrayContaining([expect.objectContaining({ PostBookingId: approved.postBookingId })]));
   }, 30_000);
 });
