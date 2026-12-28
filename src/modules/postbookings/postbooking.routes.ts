@@ -1354,6 +1354,8 @@ postbookingRouter.get('/', async (req, res, next) => {
       SELECT pb.PostBookingId,pb.PreBookingId,fn_CaseReference(pb.PostBookingId) AS CaseRef,
              pb.WorkflowStatus,pb.CaseStatus,pb.CancellationDate,pb.CancellationReason,
              pb.CancelledBy,pb.CancelledByUserId,cancelled.FullName AS CancelledByName,
+             pb.PreviousCancellationDate,pb.PreviousCancellationReason,
+             pb.PreviousCancelledBy,pb.PreviousCancelledByUserId,prevCancelled.FullName AS PreviousCancelledByName,
              pb.ApprovedAt,approved.FullName AS ApprovedBy,
              pb.DownPaymentConfirmedAt,paid.FullName AS PaidBy,pb.CreatedAt,
              p.MovementDirection,p.TravelMode,p.TravelPreferences,
@@ -1364,6 +1366,7 @@ postbookingRouter.get('/', async (req, res, next) => {
       LEFT JOIN users approved ON approved.UserId=pb.ApprovedByUserId
       LEFT JOIN users paid ON paid.UserId=pb.DownPaymentConfirmedByUserId
       LEFT JOIN users cancelled ON cancelled.UserId=pb.CancelledByUserId
+      LEFT JOIN users prevCancelled ON prevCancelled.UserId=pb.PreviousCancelledByUserId
       WHERE :department=''
          OR (:department='Post-Booking' AND pb.CaseStatus='Active'
            AND pb.WorkflowStatus='OperationsActive' AND NOT EXISTS (

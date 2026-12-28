@@ -361,6 +361,12 @@ describe('API authentication and response envelope', () => {
       });
       expect(allowed.status).toBe(401);
 
+      const sameOrigin = await fetch(`${baseUrl}/api/v1/auth/refresh`, {
+        method: 'POST',
+        headers: { Origin: baseUrl },
+      });
+      expect(sameOrigin.status).toBe(401);
+
       const deniedLogout = await fetch(`${baseUrl}/api/v1/auth/logout`, {
         method: 'POST',
         headers: { Origin: 'https://unlisted.example.test' },
