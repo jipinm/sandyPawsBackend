@@ -22,6 +22,7 @@ mysqlSuite('MariaDB/MySQL Pre-Booking workflow', () => {
   let baseUrl = '';
   let accessToken = '';
   let accountsAccessToken = '';
+  let operationsAccessToken = '';
   let userId = 0;
   let breedId = 0;
   let defaultVaccineId = 0;
@@ -59,7 +60,12 @@ mysqlSuite('MariaDB/MySQL Pre-Booking workflow', () => {
     travelMode: 'InCabin',
     travelPreferences: null,
     pets: [
-      { petName: 'Default checklist pet', petType: 'dog', breedId: breed, vaccines: [] },
+      {
+        petName: 'Default checklist pet',
+        petType: 'dog',
+        breedId: breed,
+        vaccines: [{ name: `Explicit vaccine ${fixtureSuffix}`, status: 'Completed' }],
+      },
       {
         petName: 'Explicit vaccine pet',
         petType: 'cat',
@@ -129,6 +135,28 @@ mysqlSuite('MariaDB/MySQL Pre-Booking workflow', () => {
       registerLatestTokenSession(accountsAuthUser, accountsAccessToken);
     }
 
+    const [operationsRows] = await pool.execute(
+      `SELECT UserId,FullName,Email,Role FROM users
+       WHERE IsActive=1 AND Role IN ('Operations','Admin')
+       ORDER BY CASE WHEN Role='Operations' THEN 0 ELSE 1 END,UserId LIMIT 1`,
+    );
+    const operationsUser = (operationsRows as Array<{ UserId: number; FullName: string; Email: string; Role: string }>)[0];
+    if (!operationsUser) throw new Error('The integration database needs an active Operations or Admin user.');
+    if (operationsUser.UserId === user.UserId) {
+      operationsAccessToken = accessToken;
+    } else if (operationsUser.UserId === accountsUser.UserId) {
+      operationsAccessToken = accountsAccessToken;
+    } else {
+      const operationsAuthUser = {
+        userId: operationsUser.UserId,
+        email: operationsUser.Email,
+        role: operationsUser.Role,
+        name: operationsUser.FullName,
+      };
+      operationsAccessToken = createAccessToken(operationsAuthUser);
+      registerLatestTokenSession(operationsAuthUser, operationsAccessToken);
+    }
+
     fixtureSuffix = `int-${randomUUID()}`;
     const defaultVaccine = `Default vaccine ${fixtureSuffix}`;
     const explicitVaccine = `Explicit vaccine ${fixtureSuffix}`;
@@ -175,6 +203,20 @@ mysqlSuite('MariaDB/MySQL Pre-Booking workflow', () => {
 
       await pool.execute(
         `DELETE t FROM postbookingtasks t
+         JOIN postbookings pb ON pb.PostBookingId=t.PostBookingId
+         JOIN prebookings p ON p.PreBookingId=pb.PreBookingId
+         WHERE p.ClientId=:clientId`,
+        { clientId },
+      );
+      await pool.execute(
+        `DELETE t FROM postbookingpayments t
+         JOIN postbookings pb ON pb.PostBookingId=t.PostBookingId
+         JOIN prebookings p ON p.PreBookingId=pb.PreBookingId
+         WHERE p.ClientId=:clientId`,
+        { clientId },
+      );
+      await pool.execute(
+        `DELETE t FROM postbookingpaymentrequests t
          JOIN postbookings pb ON pb.PostBookingId=t.PostBookingId
          JOIN prebookings p ON p.PreBookingId=pb.PreBookingId
          WHERE p.ClientId=:clientId`,
@@ -242,6 +284,7 @@ mysqlSuite('MariaDB/MySQL Pre-Booking workflow', () => {
       { importEmail, exportEmail },
     );
     const persisted = persistedRows as Array<Record<string, unknown>>;
+    // Breed default vaccines added by the create procedure are removed again.
     expect(persisted).toHaveLength(4);
     for (const row of persisted) {
       expect(row.NumberOfPets).toBe(2);
@@ -254,11 +297,9 @@ mysqlSuite('MariaDB/MySQL Pre-Booking workflow', () => {
     expect(persisted.every((row) => row.PostBookingId === null && row.WorkflowStatus === null
       && row.TaskType === null && row.TaskStatus === null)).toBe(true);
     expect(persisted.filter((row) => row.VaccineName === `Default vaccine ${fixtureSuffix}`))
-      .toHaveLength(2);
-    expect(persisted.filter((row) => row.VaccineName === `Default vaccine ${fixtureSuffix}`)
-      .every((row) => row.Status === 'Unconfirmed')).toBe(true);
+      .toHaveLength(0);
     expect(persisted.filter((row) => row.VaccineName === `Explicit vaccine ${fixtureSuffix}`))
-      .toHaveLength(2);
+      .toHaveLength(4);
     expect(persisted.filter((row) => row.VaccineName === `Explicit vaccine ${fixtureSuffix}`)
       .every((row) => row.Status === 'Completed')).toBe(true);
 
@@ -346,7 +387,12 @@ mysqlSuite('MariaDB/MySQL Pre-Booking workflow', () => {
       method: 'POST',
       body: JSON.stringify({
         ...payload(email, '+971501234569', 'Export', breedId),
-        pets: [{ petName: 'Invalid breed', petType: 'dog', breedId: 2147483647, vaccines: [] }],
+        pets: [{
+          petName: 'Invalid breed',
+          petType: 'dog',
+          breedId: 2147483647,
+          vaccines: [{ name: `Explicit vaccine ${fixtureSuffix}`, status: 'Completed' }],
+        }],
       }),
     });
     expect(response.status).toBe(500);
@@ -359,7 +405,7 @@ mysqlSuite('MariaDB/MySQL Pre-Booking workflow', () => {
     expect(rows).toHaveLength(0);
   }, 30_000);
 
-  it('keeps Pending Review out of department worklists until approval hands it to Accounts', async () => {
+  it('keeps Pending Review out of department worklists until approval hands the payment request to Post-Booking', async () => {
     const approved = await createBooking(`approved-${fixtureSuffix}@example.test`, '+971501234570', 'Export');
     const cancelled = await createBooking(`cancelled-${fixtureSuffix}@example.test`, '+971501234571', 'Export');
     const approvedPromotion = await api(`/api/v1/prebookings/${approved.preBookingId}/promote`, { method: 'POST' });
@@ -426,9 +472,9 @@ mysqlSuite('MariaDB/MySQL Pre-Booking workflow', () => {
     const postApprovalQueue = await api('/api/v1/postbookings?department=Post-Booking');
     const accountsPaymentQueue = await api('/api/v1/postbookings?department=Accounts');
     expect((postApprovalQueue.body.responseData as { items: Array<{ PostBookingId: number }> }).items)
-      .not.toEqual(expect.arrayContaining([expect.objectContaining({ PostBookingId: approved.postBookingId })]));
-    expect((accountsPaymentQueue.body.responseData as { items: Array<{ PostBookingId: number }> }).items)
       .toEqual(expect.arrayContaining([expect.objectContaining({ PostBookingId: approved.postBookingId })]));
+    expect((accountsPaymentQueue.body.responseData as { items: Array<{ PostBookingId: number }> }).items)
+      .not.toEqual(expect.arrayContaining([expect.objectContaining({ PostBookingId: approved.postBookingId })]));
     const [pendingRequestRows] = await pool.execute(
       `SELECT pb.WorkflowStatus,t.TaskType,t.AssignedTeam,t.TaskStatus
        FROM postbookings pb JOIN postbookingtasks t ON t.PostBookingId=pb.PostBookingId
@@ -439,7 +485,7 @@ mysqlSuite('MariaDB/MySQL Pre-Booking workflow', () => {
       expect.objectContaining({
         WorkflowStatus: 'AwaitingDownPayment',
         TaskType: 'Payment request',
-        AssignedTeam: 'Accounts',
+        AssignedTeam: 'PostBooking',
         TaskStatus: 'Queued',
       }),
     ]));
@@ -447,14 +493,17 @@ mysqlSuite('MariaDB/MySQL Pre-Booking workflow', () => {
     const earlyConfirmation = await apiAs(
       accountsAccessToken,
       `/api/v1/postbookings/${approved.postBookingId}/confirm-down-payment`,
-      { method: 'POST' },
+      { method: 'POST', body: JSON.stringify({ receiptType: 'full' }) },
     );
     expect(earlyConfirmation.response.status).toBe(409);
 
     const requestResult = await apiAs(
-      accountsAccessToken,
+      operationsAccessToken,
       `/api/v1/postbookings/${approved.postBookingId}/record-payment-request`,
-      { method: 'POST' },
+      {
+        method: 'POST',
+        body: JSON.stringify({ plan: 'full', totalAmountMinor: 100000, depositAmountMinor: 0, requestChannel: 'Email' }),
+      },
     );
     expect(requestResult.response.status).toBe(200);
     const [requestTasks] = await pool.execute(
@@ -471,7 +520,7 @@ mysqlSuite('MariaDB/MySQL Pre-Booking workflow', () => {
     const confirmation = await apiAs(
       accountsAccessToken,
       `/api/v1/postbookings/${approved.postBookingId}/confirm-down-payment`,
-      { method: 'POST' },
+      { method: 'POST', body: JSON.stringify({ receiptType: 'full' }) },
     );
     expect(confirmation.response.status).toBe(200);
     const [activeCaseRows] = await pool.execute(

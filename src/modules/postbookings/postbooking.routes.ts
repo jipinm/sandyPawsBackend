@@ -1221,7 +1221,7 @@ async function requireNoPendingPaymentRequest(connection: DbConnection, postBook
     { postBookingId },
   );
   if ((rows as unknown[]).length) {
-    throw new AppError(409, 'Accounts must record the payment request before confirming payment.', 'PAYMENT_REQUEST_REQUIRED');
+    throw new AppError(409, 'The payment request must be recorded before confirming payment.', 'PAYMENT_REQUEST_REQUIRED');
   }
 }
 
@@ -1354,6 +1354,8 @@ postbookingRouter.get('/', async (req, res, next) => {
       SELECT pb.PostBookingId,pb.PreBookingId,fn_CaseReference(pb.PostBookingId) AS CaseRef,
              pb.WorkflowStatus,pb.CaseStatus,pb.CancellationDate,pb.CancellationReason,
              pb.CancelledBy,pb.CancelledByUserId,cancelled.FullName AS CancelledByName,
+             pb.PreviousCancellationDate,pb.PreviousCancellationReason,
+             pb.PreviousCancelledBy,pb.PreviousCancelledByUserId,prevCancelled.FullName AS PreviousCancelledByName,
              pb.ApprovedAt,approved.FullName AS ApprovedBy,
              pb.DownPaymentConfirmedAt,paid.FullName AS PaidBy,pb.CreatedAt,
              p.MovementDirection,p.TravelMode,p.TravelPreferences,
@@ -1364,7 +1366,14 @@ postbookingRouter.get('/', async (req, res, next) => {
       LEFT JOIN users approved ON approved.UserId=pb.ApprovedByUserId
       LEFT JOIN users paid ON paid.UserId=pb.DownPaymentConfirmedByUserId
       LEFT JOIN users cancelled ON cancelled.UserId=pb.CancelledByUserId
+      LEFT JOIN users prevCancelled ON prevCancelled.UserId=pb.PreviousCancelledByUserId
       WHERE :department=''
+         OR (:department='Post-Booking' AND pb.CaseStatus='Active'
+           AND pb.WorkflowStatus='AwaitingDownPayment' AND EXISTS (
+             SELECT 1 FROM postbookingtasks requestTask
+             WHERE requestTask.PostBookingId=pb.PostBookingId
+               AND requestTask.TaskType='Payment request' AND requestTask.TaskStatus<>'Completed'
+           ))
          OR (:department='Post-Booking' AND pb.CaseStatus='Active'
            AND pb.WorkflowStatus='OperationsActive' AND NOT EXISTS (
              SELECT 1 FROM postbookingpaymentrequests initialRequest
@@ -1387,7 +1396,11 @@ postbookingRouter.get('/', async (req, res, next) => {
                     WHERE payment.PostBookingId=pb.PostBookingId) < initialRequest.TotalAmountMinor
          ))
          OR (:department='Accounts' AND pb.CaseStatus='Active' AND (
-           pb.WorkflowStatus='AwaitingDownPayment'
+           (pb.WorkflowStatus='AwaitingDownPayment' AND NOT EXISTS (
+             SELECT 1 FROM postbookingtasks requestTask
+             WHERE requestTask.PostBookingId=pb.PostBookingId
+               AND requestTask.TaskType='Payment request' AND requestTask.TaskStatus<>'Completed'
+           ))
            OR (pb.WorkflowStatus='OperationsActive' AND EXISTS (
              SELECT 1 FROM postbookingpaymentrequests initialRequest
              WHERE initialRequest.PostBookingId=pb.PostBookingId
@@ -1539,6 +1552,19 @@ postbookingRouter.post('/:postBookingId/approve', async (req, res, next) => {
         throw new AppError(409, 'Only cases pending intake review can be approved.', 'INTAKE_NOT_PENDING');
       }
 
+      // Approval needs every pet to have vaccinations, all of them Completed.
+      const [unready] = await connection.query(
+        `SELECT p.PetId FROM postbookings pb
+         JOIN pets p ON p.PreBookingId=pb.PreBookingId
+         LEFT JOIN petvaccinations pv ON pv.PetId=p.PetId
+         WHERE pb.PostBookingId=:postBookingId AND (pv.PetId IS NULL OR pv.Status<>'Completed')
+         LIMIT 1`,
+        { postBookingId },
+      );
+      if ((unready as unknown[]).length) {
+        throw new AppError(409, 'All vaccinations must be Completed before the intake can be approved.', 'VACCINATION_INCOMPLETE');
+      }
+
       const [result] = await connection.query(
         `UPDATE postbookings
          SET WorkflowStatus='AwaitingDownPayment',
@@ -1554,7 +1580,7 @@ postbookingRouter.post('/:postBookingId/approve', async (req, res, next) => {
       await completeIntakeReview(connection, postBookingId, req.authUser!.userId);
       await connection.query(
         `INSERT INTO postbookingtasks (PostBookingId,TaskType,AssignedTeam)
-         VALUES (:postBookingId,'Payment request','Accounts')`,
+         VALUES (:postBookingId,'Payment request','PostBooking')`,
         { postBookingId },
       );
     });
@@ -1564,7 +1590,7 @@ postbookingRouter.post('/:postBookingId/approve', async (req, res, next) => {
   }
 });
 
-postbookingRouter.post('/:postBookingId/record-payment-request', requireRole('Accounts'), async (req, res, next) => {
+postbookingRouter.post('/:postBookingId/record-payment-request', requireRole('Operations'), async (req, res, next) => {
   try {
     const postBookingId = idSchema.parse(req.params.postBookingId);
     const input = paymentRequestSchema.parse(req.body);
@@ -1617,7 +1643,7 @@ postbookingRouter.post('/:postBookingId/record-payment-request', requireRole('Ac
         { postBookingId, userId: req.authUser!.userId },
       );
       if (affectedRows(result) !== 1) {
-        throw new AppError(409, 'There is no pending Accounts payment request to record.', 'PAYMENT_REQUEST_NOT_PENDING');
+        throw new AppError(409, 'There is no pending payment request to record.', 'PAYMENT_REQUEST_NOT_PENDING');
       }
 
       await connection.query(

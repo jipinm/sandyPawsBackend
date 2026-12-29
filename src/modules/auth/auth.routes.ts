@@ -42,7 +42,9 @@ const refreshCookieOptions = () => ({
 });
 const requireTrustedOrigin = (req: Request, _res: Response, next: NextFunction) => {
   const origin = req.get('origin');
-  if (!origin || env.corsOrigins.includes(origin)) return next();
+  const host = req.get('host');
+  const requestOrigin = host ? `${req.protocol}://${host}` : '';
+  if (!origin || origin === requestOrigin || env.corsOrigins.includes(origin)) return next();
   return next(new AppError(403, 'Request origin is not allowed', 'FORBIDDEN'));
 };
 

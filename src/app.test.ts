@@ -361,6 +361,12 @@ describe('API authentication and response envelope', () => {
       });
       expect(allowed.status).toBe(401);
 
+      const sameOrigin = await fetch(`${baseUrl}/api/v1/auth/refresh`, {
+        method: 'POST',
+        headers: { Origin: baseUrl },
+      });
+      expect(sameOrigin.status).toBe(401);
+
       const deniedLogout = await fetch(`${baseUrl}/api/v1/auth/logout`, {
         method: 'POST',
         headers: { Origin: 'https://unlisted.example.test' },
@@ -526,7 +532,7 @@ describe('API authentication and response envelope', () => {
     const accessToken = registerTestAccessToken({
       userId: 7,
       email: 'accounts-test@sandypaws.example',
-      role: 'Accounts',
+      role: 'Operations',
       name: 'Accounts API test',
     });
     const headers = {
@@ -632,11 +638,11 @@ describe('API authentication and response envelope', () => {
     expect(mockSqlStatements.every((statement) => !/postbookings|postbookingtasks/i.test(statement))).toBe(true);
   });
 
-  it('allows only Accounts or Admin to record a payment request before Post-Booking SQL', async () => {
+  it('allows only Operations or Admin to record a payment request before Post-Booking SQL', async () => {
     const accessToken = registerTestAccessToken({
       userId: 7,
       email: 'operations@sandypaws.example',
-      role: 'Operations',
+      role: 'Accounts',
       name: 'Operations Tester',
     });
     const response = await fetch(`${baseUrl}/api/v1/postbookings/1/record-payment-request`, {

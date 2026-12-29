@@ -28,6 +28,36 @@ const createSchema = z.object({
   pets: z.array(petSchema).min(1),
 });
 
+const returnPetSchema = z.object({
+  petId: z.number().int().positive().optional(),
+  petName: z.string().trim().max(150).optional().default(''),
+  petType: z.enum(['dog', 'cat', 'other']),
+  breedId: z.number().int().positive().nullable(),
+  vaccines: z.array(z.object({
+    name: z.string().trim().min(1).max(150),
+    status: z.enum(['Unconfirmed', 'Pending', 'Completed']),
+  })).default([]),
+});
+
+const returnUpdateSchema = z.object({
+  client: z.object({
+    name: z.string().trim().min(1).max(150),
+    phone: z.string().trim().regex(/^\+[1-9]\d{6,14}$/),
+    email: z.string().trim().email().max(254),
+    address: z.string().trim().min(1).max(500),
+    addressLine1: z.string().trim().min(1).max(125),
+    addressLine2: z.string().trim().max(125).optional().default(''),
+    city: z.string().trim().min(1).max(70),
+    region: z.string().trim().max(70).optional().default(''),
+    postalCode: z.string().trim().max(20).optional().default(''),
+    countryCode: z.string().trim().regex(/^[A-Za-z]{2}$/).transform((value) => value.toUpperCase()),
+  }),
+  movementDirection: z.enum(['Import', 'Export']),
+  travelMode: z.enum(['InCabin', 'ExcessBaggage', 'ManifestCargo', 'PrivateJet', 'LandTransport']),
+  travelPreferences: z.string().max(1000).nullable().optional(),
+  pets: z.array(returnPetSchema).min(1),
+});
+
 const vaccineUpdateSchema = z.object({
   vaccineName: z.string().trim().min(1).max(150),
   status: z.enum(['Unconfirmed', 'Pending', 'Completed']),
@@ -39,6 +69,14 @@ const checklistUpdateSchema = z.object({
 });
 
 const idSchema = z.coerce.number().int().positive();
+
+const VACCINATION_REQUIRED_MESSAGE = 'Add at least one vaccination for every pet.';
+
+function requireVaccination(pets: Array<{ vaccines: Array<{ status: string }> }>) {
+  if (pets.some((pet) => !pet.vaccines.length)) {
+    throw new AppError(422, VACCINATION_REQUIRED_MESSAGE, 'VACCINATION_REQUIRED');
+  }
+}
 
 export const prebookingRouter = Router();
 prebookingRouter.use(requireAuth);
@@ -75,6 +113,7 @@ prebookingRouter.get('/', async (req, res, next) => {
     const stage = typeof req.query.stage === 'string' ? req.query.stage : '';
     const result = await withConnection(async (db) => db.query(`
         SELECT p.PreBookingId,p.ClientId,c.ClientName,c.ClientPhoneNumber,c.ClientEmail,c.ClientAddress,
+               c.AddressLine1,c.AddressLine2,c.City,c.Region,c.PostalCode,c.CountryCode,
                u.FullName AS CreatedBy,
                p.MovementDirection,p.TravelMode,p.TravelPreferences,p.NumberOfPets,p.CreatedAt,
                pb.WorkflowStatus,
@@ -84,12 +123,15 @@ prebookingRouter.get('/', async (req, res, next) => {
                pb.PostBookingId,
                fn_CaseReference(pb.PostBookingId) AS CaseRef,
                pb.CaseStatus,pb.CancellationDate,pb.CancellationReason,pb.CancelledBy,
-               pb.CancelledByUserId,cancelledBy.FullName AS CancelledByName
+               pb.CancelledByUserId,cancelledBy.FullName AS CancelledByName,
+               pb.PreviousCancellationDate,pb.PreviousCancellationReason,pb.PreviousCancelledBy,
+               pb.PreviousCancelledByUserId,prevCancelledBy.FullName AS PreviousCancelledByName
         FROM prebookings p
         JOIN clients c ON c.ClientId=p.ClientId
         JOIN users u ON u.UserId=p.CreatedByUserId
         LEFT JOIN postbookings pb ON pb.PreBookingId=p.PreBookingId
         LEFT JOIN users cancelledBy ON cancelledBy.UserId=pb.CancelledByUserId
+        LEFT JOIN users prevCancelledBy ON prevCancelledBy.UserId=pb.PreviousCancelledByUserId
         WHERE (:stage='' OR CASE WHEN pb.PostBookingId IS NULL THEN 'NotHandedOver'
                                  WHEN pb.CaseStatus<>'Active' THEN pb.CaseStatus
                                  ELSE pb.WorkflowStatus END=:stage)
@@ -147,6 +189,244 @@ prebookingRouter.get('/', async (req, res, next) => {
   }
 });
 
+prebookingRouter.put('/:preBookingId/return', async (req, res, next) => {
+  try {
+    const preBookingId = idSchema.parse(req.params.preBookingId);
+    const input = returnUpdateSchema.parse(req.body);
+    requireVaccination(input.pets);
+    const updated = await withTransaction(async (tx) => {
+      const [rows] = await tx.execute(
+        `SELECT p.PreBookingId,p.ClientId,p.TravelMode,
+                pb.PostBookingId,pb.CaseStatus,pb.WorkflowStatus,
+                fn_CaseReference(pb.PostBookingId) AS CaseRef
+         FROM prebookings p
+         JOIN postbookings pb ON pb.PreBookingId=p.PreBookingId
+         WHERE p.PreBookingId=:preBookingId
+         LIMIT 1 FOR UPDATE`,
+        { preBookingId },
+      );
+      const record = (rows as Array<{
+        PreBookingId: number;
+        ClientId: number;
+        TravelMode: string;
+        PostBookingId: number;
+        CaseStatus: string;
+        WorkflowStatus: string;
+        CaseRef: string;
+      }>)[0];
+      if (!record) {
+        throw new AppError(404, 'Returned Pre-Booking not found.', 'PREBOOKING_NOT_FOUND');
+      }
+      if (record.CaseStatus !== 'Cancelled' || record.WorkflowStatus !== 'PendingReview') {
+        throw new AppError(409, 'Only bookings returned from intake review can be updated and reassigned.', 'RETURN_NOT_PENDING');
+      }
+      if (input.movementDirection !== 'Export') {
+        throw new AppError(422, 'Returned intake bookings assigned to Operations must keep Export movement direction.', 'EXPORT_DIRECTION_REQUIRED');
+      }
+      if (record.TravelMode !== input.travelMode) {
+        const [journeyRows] = await tx.execute(
+          'SELECT COUNT(*) AS JourneyCount FROM exportjourneys WHERE PostBookingId=:postBookingId',
+          { postBookingId: record.PostBookingId },
+        );
+        const journeyCount = Number((journeyRows as Array<{ JourneyCount: number | string }>)[0]?.JourneyCount ?? 0);
+        if (journeyCount > 0) {
+          throw new AppError(409, 'Travel mode cannot change after journeys exist on this case.', 'TRAVEL_MODE_LOCKED');
+        }
+      }
+
+      await tx.execute(
+        `UPDATE clients
+         SET ClientName=:name,
+             ClientAddress=:address,
+             ClientPhoneNumber=:phone,
+             ClientEmail=:email,
+             AddressLine1=:addressLine1,
+             AddressLine2=NULLIF(:addressLine2,''),
+             City=:city,
+             Region=NULLIF(:region,''),
+             PostalCode=NULLIF(:postalCode,''),
+             CountryCode=:countryCode
+         WHERE ClientId=:clientId`,
+        {
+          clientId: record.ClientId,
+          name: input.client.name,
+          address: input.client.address,
+          phone: input.client.phone,
+          email: input.client.email,
+          addressLine1: input.client.addressLine1,
+          addressLine2: input.client.addressLine2,
+          city: input.client.city,
+          region: input.client.region,
+          postalCode: input.client.postalCode,
+          countryCode: input.client.countryCode,
+        },
+      );
+
+      await tx.execute(
+        `UPDATE prebookings
+         SET MovementDirection=:movementDirection,
+             TravelMode=:travelMode,
+             TravelPreferences=:travelPreferences,
+             NumberOfPets=:numberOfPets
+         WHERE PreBookingId=:preBookingId`,
+        {
+          preBookingId,
+          movementDirection: input.movementDirection,
+          travelMode: input.travelMode,
+          travelPreferences: input.travelPreferences ?? null,
+          numberOfPets: input.pets.length,
+        },
+      );
+
+      const [existingPetRows] = await tx.execute(
+        'SELECT PetId FROM pets WHERE PreBookingId=:preBookingId ORDER BY PetId',
+        { preBookingId },
+      );
+      const existingPetIds = new Set((existingPetRows as Array<{ PetId: number }>).map((row) => Number(row.PetId)));
+      const incomingPetIds = input.pets.flatMap((pet) => pet.petId ? [pet.petId] : []);
+      if (new Set(incomingPetIds).size !== incomingPetIds.length
+        || incomingPetIds.some((petId) => !existingPetIds.has(petId))) {
+        throw new AppError(422, 'One or more pets do not belong to this booking.', 'INVALID_PET');
+      }
+      const retainedPetIds = new Set(incomingPetIds);
+      for (const existingPetId of existingPetIds) {
+        if (retainedPetIds.has(existingPetId)) continue;
+        const [journeyRef] = await tx.execute(
+          'SELECT JourneyPetId FROM journeypets WHERE PetId=:petId LIMIT 1',
+          { petId: existingPetId },
+        );
+        const [visitRef] = await tx.execute(
+          'SELECT MoccaeVisitPetId FROM moccaevisitpets WHERE PetId=:petId LIMIT 1',
+          { petId: existingPetId },
+        );
+        if ((journeyRef as unknown[]).length || (visitRef as unknown[]).length) {
+          throw new AppError(409, 'A pet linked to a journey or MOCCAE visit cannot be removed.', 'PET_IN_USE');
+        }
+        await tx.execute('DELETE FROM petvaccinations WHERE PetId=:petId', { petId: existingPetId });
+        await tx.execute('DELETE FROM petcollectionchecklists WHERE PetId=:petId', { petId: existingPetId });
+        await tx.execute('DELETE FROM pets WHERE PetId=:petId AND PreBookingId=:preBookingId', {
+          petId: existingPetId,
+          preBookingId,
+        });
+      }
+
+      for (const pet of input.pets) {
+        let petId = pet.petId;
+        if (petId) {
+          await tx.execute(
+            `UPDATE pets
+             SET PetName=NULLIF(:petName,''),
+                 PetType=:petType,
+                 BreedId=:breedId
+             WHERE PetId=:petId AND PreBookingId=:preBookingId`,
+            {
+              petId,
+              preBookingId,
+              petName: pet.petName,
+              petType: pet.petType,
+              breedId: pet.breedId,
+            },
+          );
+        } else {
+          const [insertedPet] = await tx.execute(
+            `INSERT INTO pets (PreBookingId,PetType,BreedId,PetName)
+             VALUES (:preBookingId,:petType,:breedId,NULLIF(:petName,''))`,
+            {
+              preBookingId,
+              petType: pet.petType,
+              breedId: pet.breedId,
+              petName: pet.petName,
+            },
+          );
+          petId = (insertedPet as { insertId: number }).insertId;
+          await tx.execute(
+            `INSERT IGNORE INTO petcollectionchecklists (PetId,ChecklistItem)
+             VALUES (:petId,'Passport'),(:petId,'VaccinationRecords')`,
+            { petId },
+          );
+        }
+
+        const desiredVaccineNames = new Set(pet.vaccines.map((vaccine) => vaccine.name));
+        const [existingVaccines] = await tx.execute(
+          `SELECT pv.PetVaccinationId,v.VaccineName
+           FROM petvaccinations pv
+           JOIN vaccines v ON v.VaccineId=pv.VaccineId
+           WHERE pv.PetId=:petId`,
+          { petId },
+        );
+        for (const existing of existingVaccines as Array<{ PetVaccinationId: number; VaccineName: string }>) {
+          if (!desiredVaccineNames.has(existing.VaccineName)) {
+            await tx.execute(
+              'DELETE FROM petvaccinations WHERE PetVaccinationId=:id',
+              { id: existing.PetVaccinationId },
+            );
+          }
+        }
+        for (const vaccine of pet.vaccines) {
+          await tx.execute(
+            'INSERT IGNORE INTO vaccines (VaccineName) VALUES (:vaccineName)',
+            { vaccineName: vaccine.name },
+          );
+          await tx.execute(
+            `INSERT INTO petvaccinations (PetId,VaccineId,Status)
+             SELECT :petId,VaccineId,:status
+             FROM vaccines
+             WHERE VaccineName=:vaccineName
+             ON DUPLICATE KEY UPDATE Status=VALUES(Status)`,
+            { petId, vaccineName: vaccine.name, status: vaccine.status },
+          );
+        }
+      }
+
+      const [reopenResult] = await tx.execute(
+        `UPDATE postbookings
+         SET PreviousCancellationDate=CancellationDate,
+             PreviousCancellationReason=CancellationReason,
+             PreviousCancelledBy=CancelledBy,
+             PreviousCancelledByUserId=CancelledByUserId,
+             CancellationDate=NULL,
+             CancellationReason=NULL,
+             CancelledBy=NULL,
+             CancelledByUserId=NULL,
+             CaseStatus='Active',
+             WorkflowStatus='PendingReview'
+         WHERE PostBookingId=:postBookingId
+           AND CaseStatus='Cancelled'
+           AND WorkflowStatus='PendingReview'`,
+        { postBookingId: record.PostBookingId },
+      );
+      if (Number((reopenResult as { affectedRows: number }).affectedRows) !== 1) {
+        throw new AppError(409, 'Only bookings returned from intake review can be updated and reassigned.', 'RETURN_NOT_PENDING');
+      }
+
+      const [pendingIntakeTasks] = await tx.execute(
+        `SELECT TaskId FROM postbookingtasks
+         WHERE PostBookingId=:postBookingId AND TaskType='Intake review' AND TaskStatus<>'Completed'
+         LIMIT 1`,
+        { postBookingId: record.PostBookingId },
+      );
+      if (!(pendingIntakeTasks as unknown[]).length) {
+        await tx.execute(
+          `INSERT INTO postbookingtasks (PostBookingId,TaskType,AssignedTeam,TaskStatus)
+           VALUES (:postBookingId,'Intake review','PostBooking','Queued')`,
+          { postBookingId: record.PostBookingId },
+        );
+      }
+
+      return {
+        preBookingId,
+        postBookingId: record.PostBookingId,
+        caseRef: record.CaseRef,
+        caseStatus: 'Active',
+        workflowStatus: 'PendingReview',
+      };
+    });
+    sendSuccess(res, updated, 200, 'Pre-Booking updated and assigned to Operations');
+  } catch (error) {
+    next(error);
+  }
+});
+
 prebookingRouter.post('/:preBookingId/promote', async (req, res, next) => {
   try {
     const preBookingId = idSchema.parse(req.params.preBookingId);
@@ -169,6 +449,18 @@ prebookingRouter.post('/:preBookingId/promote', async (req, res, next) => {
       );
       if ((existingCases as Array<{ PostBookingId: number }>).length) {
         throw new AppError(409, 'This Pre-Booking has already been promoted.', 'ALREADY_PROMOTED');
+      }
+
+      const [unvaccinatedPets] = await tx.execute(
+        `SELECT x.PetId FROM pets x
+         WHERE x.PreBookingId=:preBookingId AND NOT EXISTS (
+           SELECT 1 FROM petvaccinations pv WHERE pv.PetId=x.PetId
+         )
+         LIMIT 1`,
+        { preBookingId },
+      );
+      if ((unvaccinatedPets as unknown[]).length) {
+        throw new AppError(409, VACCINATION_REQUIRED_MESSAGE, 'VACCINATION_REQUIRED');
       }
 
       const [inserted] = await tx.execute(
@@ -277,6 +569,7 @@ prebookingRouter.patch('/:preBookingId/pets/:petId/checklist', async (req, res, 
 prebookingRouter.post('/', async (req, res, next) => {
   try {
     const input = createSchema.parse(req.body);
+    requireVaccination(input.pets);
     const result = await withTransaction(async (tx) => {
       const [clientInsert] = await tx.execute(
         `INSERT INTO clients (ClientName,ClientAddress,ClientPhoneNumber,ClientEmail,CreatedByUserId)
@@ -311,6 +604,13 @@ prebookingRouter.post('/', async (req, res, next) => {
       const procRows = (procResult[0] as unknown as Array<Array<{ PreBookingId: number; PostBookingId: number | null; CaseRef: string | null }>>)[0];
       const preBookingResult = procRows[0];
       const preBookingId = preBookingResult.PreBookingId;
+      // usp_CreatePreBooking adds the breed's default vaccines; only the user's own selection is kept.
+      await tx.execute(
+        `DELETE pv FROM petvaccinations pv
+         JOIN pets p ON p.PetId=pv.PetId
+         WHERE p.PreBookingId=:preBookingId`,
+        { preBookingId },
+      );
       const [petRows] = await tx.execute(
         'SELECT PetId FROM pets WHERE PreBookingId=:preBookingId ORDER BY PetId',
         { preBookingId },

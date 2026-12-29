@@ -35,6 +35,17 @@ export function databaseConstraintFailure(error: unknown) {
   return null;
 }
 
+function safeErrorDetails(error: unknown) {
+  if (!error || typeof error !== 'object') return { name: 'UnknownError' };
+
+  return {
+    name: error instanceof Error ? error.name : 'UnknownError',
+    ...('code' in error && typeof error.code === 'string' ? { code: error.code } : {}),
+    ...('errno' in error && typeof error.errno === 'number' ? { errno: error.errno } : {}),
+    ...('sqlState' in error && typeof error.sqlState === 'string' ? { sqlState: error.sqlState } : {}),
+  };
+}
+
 export const errorHandler = (error: unknown, _req: Request, res: Response, _next: NextFunction) => {
   if (error instanceof SyntaxError && 'status' in error && error.status === 400 && 'body' in error) {
     return sendFailure(res, 400, 'Malformed JSON request body');
@@ -55,8 +66,12 @@ export const errorHandler = (error: unknown, _req: Request, res: Response, _next
   if (constraintFailure) {
     return sendFailure(res, constraintFailure.status, constraintFailure.message);
   }
+  // Method and path (no query string or body) show which request failed.
   console.error('Unhandled API error', {
-    name: error instanceof Error ? error.name : 'UnknownError',
+    request: `${_req?.method} ${_req?.originalUrl?.split('?')[0]}`,
+    ...(error instanceof AggregateError
+      ? { error: safeErrorDetails(error), causes: error.errors.map(safeErrorDetails) }
+      : safeErrorDetails(error)),
   });
   return sendFailure(res, 500, 'Unexpected server error');
 };
