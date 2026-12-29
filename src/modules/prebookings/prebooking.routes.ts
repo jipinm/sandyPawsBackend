@@ -234,6 +234,8 @@ prebookingRouter.put('/:preBookingId/return', async (req, res, next) => {
         }
       }
 
+      // Blank optional values are sent as NULL: comparing a bound parameter with '' inside a
+      // prepared statement fails with a collation error (1267) on the live MariaDB.
       await tx.execute(
         `UPDATE clients
          SET ClientName=:name,
@@ -241,10 +243,10 @@ prebookingRouter.put('/:preBookingId/return', async (req, res, next) => {
              ClientPhoneNumber=:phone,
              ClientEmail=:email,
              AddressLine1=:addressLine1,
-             AddressLine2=NULLIF(:addressLine2,''),
+             AddressLine2=:addressLine2,
              City=:city,
-             Region=NULLIF(:region,''),
-             PostalCode=NULLIF(:postalCode,''),
+             Region=:region,
+             PostalCode=:postalCode,
              CountryCode=:countryCode
          WHERE ClientId=:clientId`,
         {
@@ -254,10 +256,10 @@ prebookingRouter.put('/:preBookingId/return', async (req, res, next) => {
           phone: input.client.phone,
           email: input.client.email,
           addressLine1: input.client.addressLine1,
-          addressLine2: input.client.addressLine2,
+          addressLine2: input.client.addressLine2 || null,
           city: input.client.city,
-          region: input.client.region,
-          postalCode: input.client.postalCode,
+          region: input.client.region || null,
+          postalCode: input.client.postalCode || null,
           countryCode: input.client.countryCode,
         },
       );
@@ -315,14 +317,14 @@ prebookingRouter.put('/:preBookingId/return', async (req, res, next) => {
         if (petId) {
           await tx.execute(
             `UPDATE pets
-             SET PetName=NULLIF(:petName,''),
+             SET PetName=:petName,
                  PetType=:petType,
                  BreedId=:breedId
              WHERE PetId=:petId AND PreBookingId=:preBookingId`,
             {
               petId,
               preBookingId,
-              petName: pet.petName,
+              petName: pet.petName || null,
               petType: pet.petType,
               breedId: pet.breedId,
             },
@@ -330,12 +332,12 @@ prebookingRouter.put('/:preBookingId/return', async (req, res, next) => {
         } else {
           const [insertedPet] = await tx.execute(
             `INSERT INTO pets (PreBookingId,PetType,BreedId,PetName)
-             VALUES (:preBookingId,:petType,:breedId,NULLIF(:petName,''))`,
+             VALUES (:preBookingId,:petType,:breedId,:petName)`,
             {
               preBookingId,
               petType: pet.petType,
               breedId: pet.breedId,
-              petName: pet.petName,
+              petName: pet.petName || null,
             },
           );
           petId = (insertedPet as { insertId: number }).insertId;

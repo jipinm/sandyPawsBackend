@@ -234,6 +234,15 @@ describe('PUT /api/v1/prebookings/:preBookingId/return (Step 3)', () => {
     expect(response.status).toBe(409);
   });
 
+  it('sends blank optional values as NULL without comparing parameters to literals in SQL', async () => {
+    const body = validBody();
+    body.client.addressLine2 = '';
+    const response = await putReturn(body);
+    expect(response.status).toBe(200);
+    expect(executed.find((call) => /UPDATE clients/i.test(call.sql))?.params?.addressLine2).toBeNull();
+    expect(executed.some((call) => /NULLIF\(:|:\w+\s*(=|<>)\s*'/.test(call.sql))).toBe(false);
+  });
+
   it('rejects a pet without any vaccination', async () => {
     const invalid = validBody();
     invalid.pets[1].vaccines = [];

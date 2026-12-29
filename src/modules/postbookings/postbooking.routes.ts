@@ -1258,7 +1258,8 @@ postbookingRouter.get('/flights', async (req, res, next) => {
       throw new AppError(422, 'Enter a flight number, passenger ticket number, or AWB.', 'FLIGHT_REFERENCE_REQUIRED');
     }
 
-    const result = await withConnection((db) => db.execute(`
+    // query(), not execute(): prepared-statement parameters compared with literals fail on the live MariaDB (1267).
+    const result = await withConnection((db) => db.query(`
       /* POSTBOOKING_FLIGHT_LOOKUP */
       SELECT j.JourneyId,j.DestinationCountryCode,j.DestinationCity,j.DestinationTimeZone,
              j.OriginAirportCode,j.FinalDestinationAirportCode,j.AirWaybillNumber,j.PassengerTicketNumber,

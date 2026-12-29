@@ -56,6 +56,7 @@ vi.mock('./shared/db/pool.js', () => {
     return [[], []];
   };
   const query = async (sql: string, params: Record<string, unknown> = {}) => {
+    if (sql.includes('POSTBOOKING_FLIGHT_LOOKUP')) return execute(sql, params);
     mockSqlQueries.push(sql);
     mockSqlQueryParams.push(params);
     return [Array.from({ length: 18 }, () => []), []];
