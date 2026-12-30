@@ -32,6 +32,16 @@ export function databaseConstraintFailure(error: unknown) {
       message: 'This record is still referenced by another record and cannot be changed.',
     };
   }
+  // Business rules raised by our own triggers (database/mysql/05 and 08) carry a readable message.
+  const sqlState = 'sqlState' in error ? error.sqlState : '';
+  if (sqlState === '45000' && ((errno >= 50001 && errno <= 50018) || errno === 50110 || errno === 50111)) {
+    return {
+      status: 409,
+      message: 'sqlMessage' in error && typeof error.sqlMessage === 'string'
+        ? error.sqlMessage
+        : 'The change violates a database business rule.',
+    };
+  }
   return null;
 }
 

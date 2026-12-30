@@ -22,3 +22,11 @@ describe('database constraint errors', () => {
     expect(databaseConstraintFailure({ code: 'ER_BAD_FIELD_ERROR', errno: 1054 })).toBeNull();
   });
 });
+
+describe('trigger business rules', () => {
+  it('returns the trigger message as a conflict instead of a 500', () => {
+    expect(databaseConstraintFailure({ errno: 50003, sqlState: '45000', sqlMessage: 'Journey fields do not match the travel mode.' }))
+      .toEqual({ status: 409, message: 'Journey fields do not match the travel mode.' });
+    expect(databaseConstraintFailure({ errno: 50003, sqlState: 'HY000' })).toBeNull();
+  });
+});

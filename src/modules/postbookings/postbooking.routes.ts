@@ -6,6 +6,7 @@ import { requireAuth, requireRole } from '../../shared/middleware/auth.js';
 import { sendSuccess } from '../../shared/http/response.js';
 import { temporaryLegNumbers } from './flightLegOrder.js';
 import { visitHasExecution, workflowBlocker, type WorkflowReadiness } from './workflowReadiness.js';
+import { arrivalChanged, eligibleProIds, journeyRuleViolation, type StaffRow } from './postBookingRules.js';
 
 const idSchema = z.coerce.number().int().positive();
 const dateSchema = z.string().max(40).optional().default('');
@@ -55,6 +56,7 @@ const checkinSchema = z.object({
   taxi: z.enum(['', 'Yes', 'No']),
   cargoChoice: z.enum(['', 'SandyPaws pickup', 'Client self-check-in']),
   task: text(20),
+  proUserId: text(20),
   pickupAt: dateSchema,
   pickup: text(500),
   terminal: text(100),
@@ -109,6 +111,7 @@ const visitSchema = z.object({
   confirmation: z.enum(['Pending', 'Confirmed', 'Declined']),
   appointment: dateSchema,
   task: text(20),
+  proUserId: text(20),
   pickedUp: dateSchema,
   returned: dateSchema,
   arrived: dateSchema,
@@ -371,6 +374,62 @@ function dateInDubai(value: string) {
   }).format(date);
 }
 
+/** A destination agent's answer covers one arrival time, so a new arrival needs a new answer. */
+async function resetStaleAgentResponse(
+  tx: MariaDbTransaction,
+  postBookingId: number,
+  journeyId: number,
+  incoming: { arrival: Date | null; zone: string | null },
+  isLand: boolean,
+) {
+  const [rows] = await tx.connectionForRequest.query(
+    `SELECT journey.DestinationTimeZone AS zone,
+            ${isLand
+    ? '(SELECT land.ScheduledArrivalAt FROM landtransportdetails land WHERE land.JourneyId=journey.JourneyId)'
+    : '(SELECT leg.ScheduledArrivalAt FROM flightlegs leg WHERE leg.JourneyId=journey.JourneyId ORDER BY leg.LegNumber DESC LIMIT 1)'} AS arrival
+     FROM exportjourneys journey
+     WHERE journey.JourneyId=:journeyId AND journey.PostBookingId=:postBookingId`,
+    { journeyId, postBookingId },
+  );
+  const stored = (rows as Array<{ arrival: Date | string | null; zone: string | null }>)[0];
+  if (!stored || !arrivalChanged(stored, incoming)) return;
+  await tx.connectionForRequest.query(
+    `UPDATE journeyreceivers
+     SET AgentPickupStatus='Pending',PickupResponseForArrivalAt=NULL,AgentRespondedAt=NULL,AgentResponseRecordedByUserId=NULL
+     WHERE JourneyId=:journeyId AND PickupChoice='AgentPickup'`,
+    { journeyId },
+  );
+}
+
+/** Returns the case's open Ground Logistics task for the chosen PRO, creating it when there is none. */
+async function ensureProTask(
+  tx: MariaDbTransaction,
+  postBookingId: number,
+  proUserId: string,
+  taskType: string,
+): Promise<number> {
+  const userId = Number(proUserId);
+  const [users] = await tx.connectionForRequest.query('SELECT UserId,Department,IsActive FROM users');
+  if (!eligibleProIds(users as StaffRow[]).has(userId)) {
+    throw new AppError(422, 'Select an available PRO.', 'PRO_INVALID');
+  }
+  const [tasks] = await tx.connectionForRequest.query(
+    `SELECT TaskId FROM postbookingtasks
+     WHERE PostBookingId=:postBookingId AND AssignedTeam='GroundLogistics' AND AssignedToUserId=:userId
+       AND TaskType=:taskType AND TaskStatus NOT IN ('Completed','Reassigned')
+     ORDER BY TaskId LIMIT 1`,
+    { postBookingId, userId, taskType },
+  );
+  const existing = (tasks as Array<{ TaskId: number }>)[0];
+  if (existing) return existing.TaskId;
+  const [inserted] = await tx.connectionForRequest.query(
+    `INSERT INTO postbookingtasks (PostBookingId,TaskType,AssignedTeam,AssignedToUserId,AssignedAt,TaskStatus)
+     VALUES (:postBookingId,:taskType,'GroundLogistics',:userId,UTC_TIMESTAMP(0),'Assigned')`,
+    { postBookingId, taskType, userId },
+  );
+  return (inserted as unknown as { insertId: number }).insertId;
+}
+
 async function saveJourneys(
   tx: MariaDbTransaction,
   postBookingId: number,
@@ -436,6 +495,14 @@ async function saveJourneys(
     if (isLand && journey.roadDepart && journey.roadArrive && asDate(journey.roadArrive)! < asDate(journey.roadDepart)!) {
       throw new AppError(422, 'Arrival time must not precede departure time.', 'LAND_TIME_ORDER');
     }
+    const violation = journeyRuleViolation(caseItem.mode, journey);
+    if (violation) throw new AppError(422, violation.message, violation.code);
+    if (journey.id) {
+      await resetStaleAgentResponse(tx, postBookingId, journey.id, {
+        arrival: asDate(isLand ? journey.roadArrive : journey.legs.at(-1)?.arrive),
+        zone: journey.zone || null,
+      }, isLand);
+    }
     const journeyRequest = new sql.Request(tx)
       .input('PostBookingId', sql.Int, postBookingId)
       .input('PlannedTravelMonth', sql.TinyInt, !isLand && !isBooked && monthParts.length ? monthParts[1] : null)
@@ -445,8 +512,8 @@ async function saveJourneys(
       .input('DestinationCountryCode', sql.Char(2), journey.country.toUpperCase() || null)
       .input('DestinationCity', sql.NVarChar(100), journey.city || null)
       .input('DestinationTimeZone', sql.NVarChar(100), journey.zone || null)
-      .input('PassengerTicketNumber', sql.NVarChar(50), ['cabin', 'baggage', 'jet'].includes(caseItem.mode) ? journey.ticket || null : null)
-      .input('AirWaybillNumber', sql.NVarChar(50), caseItem.mode === 'cargo' ? journey.awb || null : null)
+      .input('PassengerTicketNumber', sql.NVarChar(50), ['cabin', 'baggage'].includes(caseItem.mode) ? journey.ticket.trim() || null : null)
+      .input('AirWaybillNumber', sql.NVarChar(50), caseItem.mode === 'cargo' ? journey.awb.trim() || null : null)
       .input('CargoFlightType', sql.VarChar(20), caseItem.mode === 'cargo' ? journey.cargoType || null : null)
       .input('LandVehicleType', sql.NVarChar(50), isLand ? journey.vehicle || null : null);
     let journeyId: number;
@@ -680,6 +747,9 @@ async function saveVisits(tx: MariaDbTransaction, postBookingId: number, caseIte
     if (existingVisit && existingVisit.VisitArrangement !== arrangement && !sameConfirmedAppointment) {
       throw new AppError(409, 'Confirm the MOCCAE appointment before changing the visit arrangement.', 'MOCCAE_CONFIRMATION_REQUIRED');
     }
+    const taskId = arrangement === 'SandyPawsTaxi' && visit.proUserId
+      ? await ensureProTask(tx, postBookingId, visit.proUserId, 'MOCCAE pickup')
+      : visit.task ? Number(visit.task) : null;
     const executionRecorded = visitHasExecution(visit);
     if (visit.confirmation === 'Confirmed' && !visit.appointment) {
       throw new AppError(422, 'Set the MOCCAE appointment date and time before confirming it.', 'MOCCAE_APPOINTMENT_REQUIRED');
@@ -705,17 +775,17 @@ async function saveVisits(tx: MariaDbTransaction, postBookingId: number, caseIte
         throw new AppError(409, 'Inspection attendance and pickup must be recorded on the UAE appointment date.', 'MOCCAE_APPOINTMENT_DAY_REQUIRED');
       }
     }
-    if (arrangement === 'SandyPawsTaxi' && visit.pickedUp && !visit.task) {
-      throw new AppError(422, 'Select a Ground Logistics task before recording the pet pickup time.', 'MOCCAE_TASK_REQUIRED');
+    if (arrangement === 'SandyPawsTaxi' && visit.pickedUp && !taskId) {
+      throw new AppError(422, 'Select a PRO before recording the pet pickup time.', 'MOCCAE_TASK_REQUIRED');
     }
-    if (visit.task) {
+    if (taskId) {
       const [taskRows] = await tx.connectionForRequest.query(
         `SELECT TaskId FROM postbookingtasks
          WHERE TaskId=:taskId AND PostBookingId=:postBookingId
            AND AssignedTeam='GroundLogistics' AND AssignedToUserId IS NOT NULL
            AND TaskStatus<>'Reassigned'
          LIMIT 1`,
-        { taskId: Number(visit.task), postBookingId },
+        { taskId, postBookingId },
       );
       if (!(taskRows as unknown[]).length) {
         throw new AppError(422, 'Select an assigned Ground Logistics task for this case.', 'MOCCAE_TASK_INVALID');
@@ -731,7 +801,7 @@ async function saveVisits(tx: MariaDbTransaction, postBookingId: number, caseIte
     }
     const visitRequest = new sql.Request(tx)
       .input('PostBookingId', sql.Int, postBookingId)
-      .input('TaskId', sql.Int, visit.task ? Number(visit.task) : null)
+      .input('TaskId', sql.Int, taskId)
       .input('VisitArrangement', sql.VarChar(25), arrangement)
       .input('ClientConfirmationStatus', sql.VarChar(20), visit.confirmation)
       .input('ScheduledAt', sql.DateTimeOffset(0), asDate(visit.appointment))
@@ -802,7 +872,7 @@ async function saveVisits(tx: MariaDbTransaction, postBookingId: number, caseIte
   }
 }
 
-async function saveCheckins(tx: MariaDbTransaction, caseItem: z.infer<typeof caseSchema>) {
+async function saveCheckins(tx: MariaDbTransaction, postBookingId: number, caseItem: z.infer<typeof caseSchema>) {
   for (const journey of caseItem.journeys) {
     const checkin = journey.checkin;
     if (!checkin) continue;
@@ -861,15 +931,18 @@ async function saveCheckins(tx: MariaDbTransaction, caseItem: z.infer<typeof cas
     if (!checkin.pickupAt) {
       throw new AppError(422, 'Enter the scheduled pickup time for the transfer.', 'TRANSFER_PICKUP_TIME_REQUIRED');
     }
-    if (caseItem.mode === 'cargo' && !checkin.task) {
-      throw new AppError(422, 'Assign a Ground Logistics task for cargo pickup.', 'CARGO_TASK_REQUIRED');
+    if (caseItem.mode === 'cargo' && !checkin.task && !checkin.proUserId) {
+      throw new AppError(422, 'Select a PRO for cargo pickup.', 'CARGO_TASK_REQUIRED');
     }
+    const transferTaskId = caseItem.mode === 'cargo' && checkin.proUserId
+      ? await ensureProTask(tx, postBookingId, checkin.proUserId, 'Cargo pickup')
+      : checkin.task ? Number(checkin.task) : null;
     const transferType = caseItem.mode === 'cargo' ? 'CargoPetPickup' : 'PassengerTaxi';
     const existingTransferId = existingTransfers.recordset[0]?.AirportTransferId as number | undefined;
     const transferRequest = new sql.Request(tx)
       .input('FlightDayCheckInId', sql.Int, checkinId)
       .input('TransferType', sql.VarChar(25), transferType)
-      .input('TaskId', sql.Int, checkin.task ? Number(checkin.task) : null)
+      .input('TaskId', sql.Int, transferTaskId)
       .input('ScheduledPickupAt', sql.DateTimeOffset(0), asDate(checkin.pickupAt))
       .input('PickupAddress', sql.NVarChar(500), checkin.pickup.trim())
       .input('DropOffAirportCode', sql.Char(3), journey.origin.toUpperCase())
@@ -1228,7 +1301,7 @@ async function requireNoPendingPaymentRequest(connection: DbConnection, postBook
 postbookingRouter.get('/catalogs', async (_req, res, next) => {
   try {
     const result = await withConnection(async (db) => db.query(`
-      SELECT UserId,FullName,Department,Role FROM users ORDER BY FullName;
+      SELECT UserId,FullName,Department,Role,IsActive FROM users ORDER BY FullName;
       SELECT AgentId,AgentName,CompanyName,PhoneNumber,Email FROM destinationagents ORDER BY AgentName;
       SELECT DestinationHolidayId,CountryCode,RegionOrCity,LocalDate,HolidayName
       FROM destinationholidays ORDER BY CountryCode,LocalDate,HolidayName;
@@ -2027,7 +2100,7 @@ postbookingRouter.put('/:postBookingId/modules/:module', async (req, res, next) 
       }
       if (module === 'checkin') {
         await requireWorkflowReadiness(tx.connectionForRequest, postBookingId);
-        await saveCheckins(tx, caseItem);
+        await saveCheckins(tx, postBookingId, caseItem);
       }
       if (module === 'receiver') {
         await requireWorkflowReadiness(tx.connectionForRequest, postBookingId);
